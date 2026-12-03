@@ -36,13 +36,24 @@ from .utils import MMQ_QUANT_TYPES, MMVQ_QUANT_TYPES, logger
 
 #: Host-resident experts use the grouped path once ``tokens * top_k`` reaches
 #: this many routes per expert (the vec kernel then moves at least as many
-#: bytes over PCIe as copying every expert once).
+#: bytes over PCIe as copying every expert once). Measured on a 3090 (PCIe 3
+#: x16) with a GLM-5.3-Flash layer: vec 7.7 ms per token, grouped 254 ms flat,
+#: crossover at 33 tokens = 0.92 routes per expert.
 HOST_GROUPED_ROUTES_PER_EXPERT = 1.0
 #: Device-resident IQ experts (no MMQ kernel) switch from the vec kernel to
-#: the grouped path at this many routes per expert.
-RESIDENT_GROUPED_ROUTES_PER_EXPERT = 8.0
+#: the grouped path at this many routes per expert. Same layer on the device:
+#: vec 0.187 ms per token, grouped ~57 ms + 1.5 us per token, crossover near
+#: 310 tokens = 8.6 routes per expert.
+RESIDENT_GROUPED_ROUTES_PER_EXPERT = 9.0
 #: Device-resident standard/K-quant experts use MMQ above this many tokens.
 MMQ_MIN_TOKENS = 64
+#: ...and switch from MMQ to the grouped path at this many routes per expert
+#: (Q4_K/Q6_K, 200 experts, 4096x2048: MMQ 0.066 ms per token, grouped ~41 ms
+#: flat; crossover near 600 tokens = 24 routes per expert).
+MMQ_GROUPED_ROUTES_PER_EXPERT = 24.0
+#: ggml_moe_a8 (CUDA MMQ) addresses the stacked experts with 32-bit offsets
+#: and faults on larger tensors; the grouped path slices them per chunk.
+MMQ_MAX_WEIGHT_BYTES = (1 << 31) - 1
 
 
 class GGUFMoEKernel(StrEnum):
@@ -59,7 +70,10 @@ def select_moe_kernel(
     w13_type: int,
     w2_type: int,
     host_resident: bool,
+    max_weight_bytes: int = 0,
 ) -> GGUFMoEKernel:
+    """Pick the kernel path; ``max_weight_bytes`` is the larger of the two
+    stacked expert tensors' sizes."""
     types = {int(w13_type), int(w2_type)}
     if not types <= {int(t) for t in MMVQ_QUANT_TYPES}:
         return GGUFMoEKernel.NAIVE
@@ -69,6 +83,11 @@ def select_moe_kernel(
             return GGUFMoEKernel.DEQUANT_GROUPED
         return GGUFMoEKernel.VEC
     if types <= {int(t) for t in MMQ_QUANT_TYPES} and num_tokens > MMQ_MIN_TOKENS:
+        if (
+            max_weight_bytes > MMQ_MAX_WEIGHT_BYTES
+            or routes_per_expert >= MMQ_GROUPED_ROUTES_PER_EXPERT
+        ):
+            return GGUFMoEKernel.DEQUANT_GROUPED
         return GGUFMoEKernel.MMQ
     if routes_per_expert >= RESIDENT_GROUPED_ROUTES_PER_EXPERT:
         return GGUFMoEKernel.DEQUANT_GROUPED

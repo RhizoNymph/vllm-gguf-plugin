@@ -5,6 +5,7 @@ from gguf import GGMLQuantizationType as T
 
 from vllm_gguf_plugin.quantization.moe_kernels import (
     HOST_GROUPED_ROUTES_PER_EXPERT,
+    MMQ_GROUPED_ROUTES_PER_EXPERT,
     MMQ_MIN_TOKENS,
     RESIDENT_GROUPED_ROUTES_PER_EXPERT,
     GGUFMoEKernel,
@@ -49,7 +50,7 @@ def test_host_resident_threshold_is_routes_per_expert():
     )
 
 
-def test_resident_k_quants_keep_mmq_for_prefill():
+def test_resident_k_quants_use_mmq_for_prefill_then_grouped():
     assert (
         select_moe_kernel(MMQ_MIN_TOKENS, **GLM, **KQ, host_resident=False)
         == GGUFMoEKernel.VEC
@@ -58,8 +59,16 @@ def test_resident_k_quants_keep_mmq_for_prefill():
         select_moe_kernel(MMQ_MIN_TOKENS + 1, **GLM, **KQ, host_resident=False)
         == GGUFMoEKernel.MMQ
     )
+    first_grouped = next(
+        t for t in range(1, 100_000) if t * 8 / 288 >= MMQ_GROUPED_ROUTES_PER_EXPERT
+    )
     assert (
-        select_moe_kernel(8192, **GLM, **KQ, host_resident=False) == GGUFMoEKernel.MMQ
+        select_moe_kernel(first_grouped - 1, **GLM, **KQ, host_resident=False)
+        == GGUFMoEKernel.MMQ
+    )
+    assert (
+        select_moe_kernel(first_grouped, **GLM, **KQ, host_resident=False)
+        == GGUFMoEKernel.DEQUANT_GROUPED
     )
 
 
@@ -95,4 +104,21 @@ def test_unquantized_experts_use_the_naive_fallback(unquantized):
             16, **GLM, w13_type=unquantized, w2_type=unquantized, host_resident=False
         )
         == GGUFMoEKernel.NAIVE
+    )
+
+
+def test_mmq_is_avoided_for_expert_tensors_past_int32_offsets():
+    # ggml_moe_a8 (CUDA MMQ) indexes the stacked experts with 32-bit offsets
+    # and faults past 2 GiB (Q4_K gate/up of a 288-expert, 4096x2048 layer).
+    assert (
+        select_moe_kernel(
+            512, **GLM, **KQ, host_resident=False, max_weight_bytes=(1 << 31) - 1
+        )
+        == GGUFMoEKernel.MMQ
+    )
+    assert (
+        select_moe_kernel(
+            512, **GLM, **KQ, host_resident=False, max_weight_bytes=1 << 31
+        )
+        == GGUFMoEKernel.DEQUANT_GROUPED
     )

@@ -10,7 +10,8 @@ layer. This path moves every expert once per forward call instead:
 1. Experts are processed in chunks of ``chunk_experts``. A host-resident
    chunk is first copied into a device staging buffer with the copy engine
    (cudaMemcpy runs at full PCIe bandwidth; dequantize kernels reading through
-   UVA reach about half of it).
+   UVA reach about half of it). Copies run on a side stream into two
+   alternating buffers, overlapping the compute of the previous chunk.
 2. The chunk is dequantized into an activation-dtype scratch buffer.
 3. vLLM's Triton fused-MoE kernel runs the chunk's experts over the token
    rows routed to them (``moe_align_block_size`` with an expert map that
@@ -68,18 +69,84 @@ def _row_elements(packed: torch.Tensor, ggml_type: int) -> int:
     return packed.shape[-1] // block_bytes * block_size
 
 
+_copy_streams: dict[torch.device, torch.cuda.Stream] = {}
+
+
+def _copy_stream(device: torch.device) -> torch.cuda.Stream:
+    stream = _copy_streams.get(device)
+    if stream is None:
+        stream = _copy_streams[device] = torch.cuda.Stream(device=device)
+    return stream
+
+
+class _StagedChunks:
+    """Packed expert chunks on the device, staged from host memory if needed.
+
+    Host-resident chunks are copied on a side stream into two alternating
+    staging buffers, so the copy of chunk ``i + 1`` overlaps the dequantize
+    and GEMM of chunk ``i`` (the copy engine is the bottleneck). The side
+    stream forks from and joins the current stream, which keeps the pattern
+    valid under CUDA graph capture.
+    """
+
+    def __init__(
+        self,
+        packed: torch.Tensor,
+        bounds: list[tuple[int, int]],
+        host_resident: bool,
+        device: torch.device,
+    ):
+        self.packed, self.bounds, self.host_resident = packed, bounds, host_resident
+        if not host_resident:
+            return
+        width = max(end - start for start, end in bounds)
+        self.staging = [
+            torch.empty((width, *packed.shape[1:]), dtype=packed.dtype, device=device)
+            for _ in range(min(2, len(bounds)))
+        ]
+        self.compute = torch.cuda.current_stream(device)
+        self.copy = _copy_stream(device)
+        self.copied = [torch.cuda.Event() for _ in self.staging]
+        self.freed = [torch.cuda.Event() for _ in self.staging]
+        self.copy.wait_stream(self.compute)
+        self._issue(0)
+
+    def _issue(self, index: int) -> None:
+        if index >= len(self.bounds):
+            return
+        slot = index % len(self.staging)
+        start, end = self.bounds[index]
+        with torch.cuda.stream(self.copy):
+            if index >= len(self.staging):
+                self.copy.wait_event(self.freed[slot])
+            self.staging[slot][: end - start].copy_(
+                self.packed[start:end], non_blocking=True
+            )
+            self.copied[slot].record(self.copy)
+
+    def get(self, index: int) -> torch.Tensor:
+        start, end = self.bounds[index]
+        if not self.host_resident:
+            return self.packed[start:end]
+        slot = index % len(self.staging)
+        self.compute.wait_event(self.copied[slot])
+        self._issue(index + 1)
+        return self.staging[slot][: end - start]
+
+    def release(self, index: int) -> None:
+        """The compute stream is done reading chunk ``index``'s staging."""
+        if self.host_resident:
+            self.freed[index % len(self.staging)].record(self.compute)
+
+    def close(self) -> None:
+        if self.host_resident:
+            self.compute.wait_stream(self.copy)
+
+
 def _dequantize(
-    packed: torch.Tensor,
-    staging: torch.Tensor | None,
-    ggml_type: int,
-    cols: int,
-    dtype: torch.dtype,
+    packed: torch.Tensor, ggml_type: int, cols: int, dtype: torch.dtype
 ) -> torch.Tensor:
     count, rows, _ = packed.shape
-    if staging is not None:
-        staging = staging[:count]
-        staging.copy_(packed, non_blocking=True)
-        packed = staging
     return ops.ggml_dequantize(packed, ggml_type, count * rows, cols, dtype).view(
         count, rows, cols
     )
@@ -173,28 +240,33 @@ def dequant_grouped_moe(
             num_input_tokens=num_input_tokens,
         )
 
-    def staging_for(weight: torch.Tensor, host: bool) -> torch.Tensor | None:
-        if not host:
-            return None
-        return torch.empty(
-            (chunk_experts, *weight.shape[1:]), dtype=weight.dtype, device=x.device
-        )
+    bounds = [(start, end) for start, end, _ in chunks]
+
+    def run_pass(packed, host_resident, ggml_type, cols, a, out, routed, k, n_in):
+        source = _StagedChunks(packed, bounds, host_resident, x.device)
+        for index, (_, _, aligned) in enumerate(chunks):
+            weight = _dequantize(source.get(index), ggml_type, cols, dtype)
+            source.release(index)
+            gemm(a, weight, out, aligned, routed, k, num_input_tokens=n_in)
+        source.close()
 
     gate_up = torch.empty(num_tokens, top_k, w13_rows, dtype=dtype, device=x.device)
-    staging = staging_for(w13, w13_host_resident)
-    for start, end, aligned in chunks:
-        weight = _dequantize(w13[start:end], staging, w13_type, hidden, dtype)
-        gemm(x, weight, gate_up, aligned, False, top_k)
-    del staging
-
+    run_pass(w13, w13_host_resident, w13_type, hidden, x, gate_up, False, top_k, None)
     activated = activation(gate_up.view(-1, w13_rows))
     del gate_up
 
     down = torch.empty(num_tokens, top_k, hidden, dtype=dtype, device=x.device)
-    staging = staging_for(w2, w2_host_resident)
-    for start, end, aligned in chunks:
-        weight = _dequantize(w2[start:end], staging, w2_type, intermediate, dtype)
-        gemm(activated, weight, down, aligned, True, 1, num_input_tokens=num_tokens)
+    run_pass(
+        w2,
+        w2_host_resident,
+        w2_type,
+        intermediate,
+        activated,
+        down,
+        True,
+        1,
+        num_tokens,
+    )
 
     out = torch.empty_like(x)
     ops.moe_sum(down, out)

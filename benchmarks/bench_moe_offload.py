@@ -30,10 +30,13 @@ def packed_experts(
     """Random blocks with a small fp16 scale in the leading ``d`` field."""
     block, size = GGML_QUANT_SIZES[ggml_type]
     w = torch.randint(0, 256, (experts, rows, cols // block, size), dtype=torch.uint8)
-    if ggml_type in (T.Q6_K,):
+    # fp16 0.0078 in every scale field, so random blocks stay finite.
+    if ggml_type in (T.Q6_K, T.Q3_K):  # d is the last field
         w[..., size - 2], w[..., size - 1] = 0, 0x20
     else:
-        w[..., 0], w[..., 1] = 0, 0x20  # fp16 0.0078
+        w[..., 0], w[..., 1] = 0, 0x20
+    if ggml_type in (T.Q2_K, T.Q4_K, T.Q5_K):  # dmin follows d
+        w[..., 2], w[..., 3] = 0, 0x20
     w = w.view(experts, rows, -1)
     if device == "host":
         return get_accelerator_view_from_cpu_tensor(w.pin_memory())

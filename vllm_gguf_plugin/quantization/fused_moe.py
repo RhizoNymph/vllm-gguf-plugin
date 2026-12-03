@@ -53,6 +53,7 @@ def _fused_moe_gguf(
         w13_type=weight_type,
         w2_type=weight_type2,
         host_resident=w1_host_resident or w2_host_resident,
+        max_weight_bytes=max(w1.nbytes, w2.nbytes),
     )
     return run_gguf_moe(
         kernel,

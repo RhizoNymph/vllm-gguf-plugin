@@ -458,3 +458,60 @@ def _is_packed(name):
     from .test_glm5next_names import _is_unquantized_in_model
 
     return not _is_unquantized_in_model(name.removesuffix("_type"))
+
+
+def test_real_gguf_reader_and_iterator_end_to_end(meta, tmp_path):
+    """A small file written by gguf-py, read by the plugin's iterator (the
+    loader's path), through the adapter stream."""
+    from gguf import GGUFWriter
+
+    from vllm_gguf_plugin.weight_utils import gguf_quant_weights_iterator_multi
+
+    rng = np.random.default_rng(0)
+    experts = rng.standard_normal((3, 4, 64), dtype=np.float32)
+    k_b = rng.standard_normal((2, 64, 32), dtype=np.float32)
+    v_b = rng.standard_normal((2, 32, 64), dtype=np.float32)
+    conv = rng.standard_normal((16, 1, 4), dtype=np.float32)
+    ssm_a = -np.exp(rng.standard_normal(4, dtype=np.float32))
+    q8 = {
+        "blk.3.ffn_down_exps.weight": experts,
+        "blk.3.attn_k_b.weight": k_b,
+        "blk.3.attn_v_b.weight": v_b,
+        "blk.3.attn_q_b.weight": experts[0],
+    }
+    path = tmp_path / "glm.gguf"
+    writer = GGUFWriter(str(path), "glm5-next")
+    for name, values in q8.items():
+        packed = gguf.quants.quantize(values, T.Q8_0)
+        writer.add_tensor(name, packed, raw_dtype=T.Q8_0)
+    writer.add_tensor("blk.0.ssm_conv1d_q.weight", conv)
+    writer.add_tensor("blk.0.ssm_a", ssm_a)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    types = {t.name: t.tensor_type for t in gguf.GGUFReader(str(path)).tensors}
+    plan = build_load_plan(types, meta)
+    stream = gguf_quant_weights_iterator_multi([str(path)], plan.name_map)
+    out = dict(glm5next_weights(stream, plan))
+
+    def deq(values):
+        packed = gguf.quants.quantize(values, T.Q8_0)
+        return gguf.quants.dequantize(packed, T.Q8_0)
+
+    lm = "model.language_model.layers."
+    for e in range(3):
+        name = f"{lm}3.mlp.experts.{e}.down_proj.weight"
+        assert int(out[name.replace("weight", "weight_type")]) == int(T.Q8_0)
+        np.testing.assert_array_equal(
+            gguf.quants.dequantize(out[name].numpy(), T.Q8_0), deq(experts[e])
+        )
+    kv_b = out[f"{lm}3.self_attn.kv_b_proj.weight"]
+    expected = rebuild_kv_b(torch.from_numpy(deq(k_b)), torch.from_numpy(deq(v_b)))
+    assert torch.equal(kv_b, expected.to(torch.bfloat16))
+    assert int(out[f"{lm}3.self_attn.q_b_proj.weight_type"]) == int(T.Q8_0)
+    np.testing.assert_array_equal(out[f"{lm}0.self_attn.q_conv1d.weight"].numpy(), conv)
+    np.testing.assert_allclose(
+        out[f"{lm}0.self_attn.A_log"].numpy(), np.log(-ssm_a), rtol=1e-6
+    )

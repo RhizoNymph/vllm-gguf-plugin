@@ -22,6 +22,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .. import ops
+from .moe_expert_spec import GGUFMoEExpertSpec
 from .params import (
     GGUFUninitializedWeightParameter,
     GGUFUninitializedWeightTypeParameter,
@@ -179,9 +180,11 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         self,
         quant_config,
         moe: FusedMoEConfig,
+        expert_spec: GGUFMoEExpertSpec | None = None,
     ):
         super().__init__(moe)
         self.quant_config = quant_config
+        self.expert_spec = expert_spec
 
     def create_weights(
         self,

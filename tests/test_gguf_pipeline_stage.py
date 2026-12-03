@@ -72,7 +72,9 @@ def test_extra_blocks_past_the_trunk_are_opt_in():
 def test_tied_embeddings_reach_the_last_stage():
     last = _stage(2, 3, 30, 45)
     assert not keep_for_stage("token_embd.weight", last, num_layers=45)
-    assert keep_for_stage("token_embd.weight", last, num_layers=45, tied_embeddings=True)
+    assert keep_for_stage(
+        "token_embd.weight", last, num_layers=45, tied_embeddings=True
+    )
     assert keep_for_stage("output.weight", last, num_layers=45)
 
 
@@ -127,7 +129,9 @@ def test_iterator_skips_unselected_tensors_without_reading_them(tmp_path):
     path = tmp_path / "tiny.gguf"
     writer = GGUFWriter(str(path), "glm5-next")
     for layer in range(4):
-        writer.add_tensor(f"blk.{layer}.attn_norm.weight", np.full(8, layer, np.float32))
+        writer.add_tensor(
+            f"blk.{layer}.attn_norm.weight", np.full(8, layer, np.float32)
+        )
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()

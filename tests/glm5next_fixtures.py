@@ -64,7 +64,9 @@ def hf_shapes() -> dict[str, tuple[str, tuple[int, ...], int]]:
     """HF tensor -> (dtype, shape, count); FP8 scales dropped."""
     return {
         name: (dtype, tuple(shape), count)
-        for name, (dtype, shape, count) in load_json("hf_checkpoint_shapes.json").items()
+        for name, (dtype, shape, count) in load_json(
+            "hf_checkpoint_shapes.json"
+        ).items()
         if not name.endswith("_scale_inv")
     }
 
@@ -99,11 +101,15 @@ def gguf_packed(sample: dict) -> tuple[torch.Tensor, GGMLQuantizationType]:
     rows = len(side["rows"])
     qtype = T[side["type"]]
     if qtype == T.F32:
-        return torch.from_numpy(np.frombuffer(raw, np.float32).reshape(rows, -1).copy()), qtype
+        return torch.from_numpy(
+            np.frombuffer(raw, np.float32).reshape(rows, -1).copy()
+        ), qtype
     if qtype == T.BF16:
         data = np.frombuffer(raw, np.uint16).reshape(rows, -1).copy()
         return torch.from_numpy(data).view(torch.bfloat16), qtype
-    return torch.from_numpy(np.frombuffer(raw, np.uint8).reshape(rows, -1).copy()), qtype
+    return torch.from_numpy(
+        np.frombuffer(raw, np.uint8).reshape(rows, -1).copy()
+    ), qtype
 
 
 def decode_hf(sample: dict) -> np.ndarray:

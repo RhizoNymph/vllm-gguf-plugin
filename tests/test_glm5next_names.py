@@ -174,7 +174,7 @@ def test_global_and_vision_names(targets, gguf_name, hf_name):
 )
 def test_unknown_tensors_raise(meta, name):
     with pytest.raises(UnmappedTensorsError, match="glm5-next"):
-        glm5next_targets([name], meta)
+        glm5next_targets([name], meta, vision_depth=24)
 
 
 def test_unmapped_error_lists_every_tensor(meta):

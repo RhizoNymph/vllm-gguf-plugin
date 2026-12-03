@@ -47,7 +47,9 @@ def _stream(meta, parts):
     """Run ``parts`` ([(gguf name, packed tensor, ggml type)]) through the
     adapter's weight stream as the GGUF reader would yield them."""
     types = {name: qtype for name, _, qtype in parts}
-    plan = build_load_plan(types, meta)
+    # the NextN block is loaded by the MTP draft only
+    nextn_only = all(name.startswith("blk.45.") for name in types)
+    plan = build_load_plan(types, meta, nextn_only=nextn_only)
     raw = []
     for name, packed, qtype in parts:
         stream_name = plan.name_map[name]
@@ -70,7 +72,9 @@ def _single(meta, key, shape=None):
 
 def _check_name(meta, key):
     sample = SAMPLES[key]
-    target = glm5next_targets([sample["gguf"]["tensor"]], meta)[sample["gguf"]["tensor"]]
+    target = glm5next_targets([sample["gguf"]["tensor"]], meta)[
+        sample["gguf"]["tensor"]
+    ]
     hf = sample["hf"]["tensor"]
     if target.conversion is Conversion.EXPERTS:
         expert = int(hf.split(".mlp.experts.")[1].split(".")[0])
@@ -141,7 +145,8 @@ def test_every_sample_is_checked():
 @pytest.mark.parametrize("key", EXACT)
 def test_exact_copies(meta, key):
     target = _check_name(meta, key)
-    assert target.conversion is Conversion.NONE
+    # dense in the GGUF: served as is (also for modules built unquantized)
+    assert target.conversion in (Conversion.NONE, Conversion.DEQUANT_BF16)
     (_, value), types = _single(meta, key)
     assert not types
     np.testing.assert_array_equal(value.float().numpy(), decode_hf(SAMPLES[key]))
@@ -300,7 +305,7 @@ def test_kv_b_from_q8_0_dequantizes_k_b_along_its_own_rows(meta):
             ("blk.7.attn_k_b.weight", k_packed, T.Q8_0),
         ],
     )
-    (name, kv_b), = out
+    ((name, kv_b),) = out
     assert name.endswith("layers.7.self_attn.kv_b_proj.weight")
     expected = rebuild_kv_b(
         _deq(k_packed.reshape(-1, k_packed.shape[-1])).reshape(heads, lora, nope),
@@ -366,7 +371,7 @@ def test_hc_fn_from_q8_0_arrives_as_float32_without_type(meta):
     values = torch.randn(24, 64)
     packed = _q8_0(values)
     out = _stream(meta, [("blk.9.hc_attn_fn.weight", packed, T.Q8_0)])
-    (name, tensor), = out
+    ((name, tensor),) = out
     assert name == "model.language_model.layers.9.hc_attn_fn"
     assert tensor.dtype == torch.float32
     assert torch.equal(tensor, _deq(packed))
@@ -376,7 +381,7 @@ def test_dense_tensors_pass_through_for_dequant_targets(meta):
     """A dense GGUF (e.g. a BF16 quant) needs no dequantization."""
     wk = torch.randn(128, 64, dtype=torch.bfloat16)
     out = _stream(meta, [("blk.3.indexer.attn_k.weight", wk, T.BF16)])
-    (name, tensor), = out
+    ((name, tensor),) = out
     assert name.endswith("layers.3.self_attn.indexer.wk.weight")
     assert torch.equal(tensor, wk)
 
@@ -394,17 +399,10 @@ def test_merge_patch_embed_stacks_time_in_dim_2():
     assert torch.equal(merged[:, :, 0], t0) and torch.equal(merged[:, :, 1], t1)
 
 
-def test_full_stream_names_and_dtypes(meta):
-    """Every tensor of the real file through the stream (tiny placeholders):
-    final names are HF checkpoint names (experts per expert); dense targets
-    carry no type companion."""
-    from .glm5next_fixtures import hf_shapes
-
-    gguf_tensors = backbone_and_mmproj()
-    plan = build_load_plan({n: t for n, (t, _) in gguf_tensors.items()}, meta)
+def _placeholder_stream(plan, gguf_tensors):
     raw = []
-    for name, (qtype, shape) in gguf_tensors.items():
-        target = plan.targets[name]
+    for name, target in plan.targets.items():
+        qtype, shape = gguf_tensors[name]
         stream = plan.name_map[name]
         if qtype not in DENSE:
             raw.append((weight_type_name(stream), torch.tensor(int(qtype))))
@@ -415,25 +413,44 @@ def test_full_stream_names_and_dtypes(meta):
                 data = torch.zeros(1, block, size, dtype=torch.uint8)
             else:
                 data = torch.zeros(1, size, dtype=torch.uint8)
-        elif target.conversion in (Conversion.PATCH_EMBED_T0, Conversion.PATCH_EMBED_T1):
+        elif target.conversion in (
+            Conversion.PATCH_EMBED_T0,
+            Conversion.PATCH_EMBED_T1,
+        ):
             data = torch.zeros(1, 3, 2, 2)
         else:
             data = torch.zeros((1,) * len(shape))
         raw.append((stream, data))
+    return raw
+
+
+def test_full_stream_names_and_dtypes(meta):
+    """Every tensor of the real files through the stream (tiny placeholders),
+    the main model's plan and the MTP draft's: final names are HF checkpoint
+    names (experts per expert); dense targets carry no type companion."""
+    from .glm5next_fixtures import hf_shapes
+
+    gguf_tensors = backbone_and_mmproj()
+    types = {n: t for n, (t, _) in gguf_tensors.items()}
     hf = hf_shapes()
     allowed = set(hf) | {weight_type_name(n) for n in hf if "weight" in n}
     seen = set()
-    for name, tensor in glm5next_weights(raw, plan):
-        generic = name
-        if ".mlp.experts." in name:
-            expert = name.split(".mlp.experts.")[1].split(".")[0]
-            generic = name.replace(f".mlp.experts.{expert}.", ".mlp.experts.{e}.")
-        assert generic in allowed, name
-        seen.add(generic)
-        if name.endswith("weight_type"):
-            assert _is_packed(generic), name
-        else:
-            assert tensor.dtype.is_floating_point or tensor.dtype == torch.uint8, name
+    for plan in (
+        build_load_plan(types, meta),
+        build_load_plan(types, meta, nextn_only=True),
+    ):
+        raw = _placeholder_stream(plan, gguf_tensors)
+        for name, tensor in glm5next_weights(raw, plan):
+            generic = name
+            if ".mlp.experts." in name:
+                expert = name.split(".mlp.experts.")[1].split(".")[0]
+                generic = name.replace(f".mlp.experts.{expert}.", ".mlp.experts.{e}.")
+            assert generic in allowed, name
+            seen.add(generic)
+            if name.endswith("weight_type"):
+                assert _is_packed(generic), name
+            else:
+                assert tensor.dtype.is_floating_point or tensor.dtype == torch.uint8
     assert seen >= set(hf)
 
 

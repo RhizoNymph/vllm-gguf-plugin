@@ -84,7 +84,9 @@ def test_missing_metadata_is_a_mismatch():
     kv = metadata_kv()
     del kv["glm5-next.kda.head_dim"]
     with pytest.raises(Glm5NextConfigMismatch, match="kda.head_dim: missing"):
-        validate_glm5next_config(Glm5NextGGUFMetadata.from_kv(kv), hf_config().text_config)
+        validate_glm5next_config(
+            Glm5NextGGUFMetadata.from_kv(kv), hf_config().text_config
+        )
 
 
 @pytest.mark.parametrize(
@@ -116,7 +118,9 @@ def test_vision_mismatch_is_reported():
 
 def test_unsloth_pre_rename_shard_1_is_rejected_with_a_pointer():
     kv = {
-        (k.replace("glm5-next.", "glm5next.", 1) if k.startswith("glm5-next.") else k): v
+        (
+            k.replace("glm5-next.", "glm5next.", 1) if k.startswith("glm5-next.") else k
+        ): v
         for k, v in metadata_kv().items()
     }
     kv["general.architecture"] = "glm5next"

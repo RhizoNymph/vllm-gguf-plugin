@@ -48,7 +48,9 @@ Overview:
       multimodal/mmproj sidecars. gguf_compat.py teaches gguf-py the ggml
       types it predates (Q1_0/Q2_0/F8_E4M3) and transcodes Q2_0 to Q4_0;
       adapters can record storage decisions on the quant config before the
-      model is built (configure_quant_config).
+      model is built (configure_quant_config), and the loader records every
+      fused-MoE layer's packed expert types/shapes there
+      (get_moe_expert_specs) so expert parameters exist at construction.
     quantization: >
       quantization/* implements the GGUF quantization backend (linear, MoE,
       embeddings) over ggml block layouts; triton/ and csrc/ hold the
@@ -102,6 +104,21 @@ Features Index:
       - vllm_gguf_plugin.gguf_compat.ensure_new_ggml_types
     depends_on: [model_resolution, hybrid_models]
     doc: docs/features/qwen4exp.md
+  gguf_moe_uva_offload:
+    description: >
+      GGUF fused-MoE experts under vLLM's UVA weight offload: expert tensor
+      types/shapes recorded before model init (GGUFConfig.moe_expert_specs,
+      adapter hook get_moe_expert_specs) so the experts are real, offloadable
+      parameters; kernel choice by batch size and expert placement, with a
+      dequantize-then-grouped-GEMM path that moves each host-resident expert
+      over PCIe once per forward; swiglu clamp in every GGUF MoE path.
+    entry_points:
+      - vllm_gguf_plugin.weights_adapter.base.BaseGGUFWeightsAdapter.get_moe_expert_specs
+      - vllm_gguf_plugin.quantization.config.GGUFConfig.register_moe_expert_specs
+      - vllm_gguf_plugin.quantization.fused_moe.GGUFMoEMethod
+      - vllm_gguf_plugin.quantization.moe_kernels.select_moe_kernel
+    depends_on: [model_resolution]
+    doc: docs/features/gguf_moe_uva_offload.md
 ```
 
 ## Invariants

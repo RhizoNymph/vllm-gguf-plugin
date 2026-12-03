@@ -46,7 +46,7 @@ from vllm.triton_utils import tl
 from .. import ops
 
 #: Scratch budget for one chunk of dequantized experts (activation dtype).
-DEQUANT_CHUNK_BYTES = int(os.environ.get("VLLM_GGUF_MOE_DEQUANT_CHUNK_MB", "512")) << 20
+DEQUANT_CHUNK_BYTES = int(os.environ.get("VLLM_GGUF_MOE_DEQUANT_CHUNK_MB", "256")) << 20
 
 _COMPUTE_TYPES = {
     torch.bfloat16: tl.bfloat16,

@@ -9,6 +9,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.parameter import BasevLLMParameter
 
@@ -21,15 +22,22 @@ def _clone_loaded_weight(loaded_weight: torch.Tensor) -> torch.Tensor:
     return loaded_weight.detach().clone()
 
 
+def _gguf_replicated_weight_loader(param, loaded_weight: torch.Tensor) -> None:
+    """Replicated linears have no weight_loader_v2, and their v1 loader asserts a
+    shape the lazily shaped GGUF weight does not have yet; nothing is sharded, so
+    the parameter stores the whole tensor."""
+    param._store(loaded_weight)
+
+
 def _resolve_gguf_weight_loader(
     layer: torch.nn.Module,
     fallback_weight_loader=None,
 ):
-    return (
-        layer.weight_loader_v2
-        if hasattr(layer, "weight_loader_v2")
-        else fallback_weight_loader
-    )
+    if hasattr(layer, "weight_loader_v2"):
+        return layer.weight_loader_v2
+    if isinstance(layer, ReplicatedLinear):
+        return _gguf_replicated_weight_loader
+    return fallback_weight_loader
 
 
 def _resolve_gguf_weight_type_loader(

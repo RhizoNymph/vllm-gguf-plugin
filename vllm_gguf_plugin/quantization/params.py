@@ -12,6 +12,8 @@ from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.parameter import BasevLLMParameter
 
+from .moe_expert_spec import GGUFMoESpecError
+
 
 def _clone_loaded_weight(loaded_weight: torch.Tensor) -> torch.Tensor:
     if len(loaded_weight.shape) == 0:
@@ -222,6 +224,31 @@ def _gguf_moe_weight_type_loader(
 ) -> bool | None:
     del weight_name, expert_id
     _store_gguf_weight_type(param, loaded_weight, shard_id)
+    return True if return_success else None
+
+
+def _gguf_moe_expected_weight_type_loader(
+    param: Parameter,
+    loaded_weight: torch.Tensor,
+    weight_name: str,
+    shard_id: str,
+    expert_id: int,
+    return_success: bool = False,
+) -> bool | None:
+    """Weight-type loader for experts allocated from a GGUF expert spec.
+
+    The layer was sized for the spec's ggml type, so the checkpoint must
+    match it; a mismatch means the spec and the yielded weights disagree.
+    """
+    del shard_id, expert_id
+    loaded_type = int(loaded_weight.item())
+    if loaded_type != param.weight_type:
+        raise GGUFMoESpecError(
+            f"{weight_name} has ggml type "
+            f"{gguf.GGMLQuantizationType(loaded_type).name}, but its experts "
+            "were allocated for "
+            f"{gguf.GGMLQuantizationType(param.weight_type).name}"
+        )
     return True if return_success else None
 
 

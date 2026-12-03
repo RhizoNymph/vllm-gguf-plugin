@@ -11,7 +11,8 @@ metadata are checked against it instead. See ``docs/features/glm5next.md``.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import re
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING
 
 import gguf
@@ -32,6 +33,8 @@ if TYPE_CHECKING:
     from transformers import PretrainedConfig
     from vllm.config import ModelConfig
 
+    from ...quantization.moe_expert_spec import GGUFMoEExpertSpec
+
 logger = init_logger(__name__)
 
 GLM5NEXT_ARCHITECTURES = {"glm5_next": "Glm5NextForConditionalGeneration"}
@@ -44,6 +47,20 @@ def _tensor_types(paths: Iterable[str]) -> dict[str, gguf.GGMLQuantizationType]:
         tensor.name: tensor.tensor_type
         for path in paths
         for tensor in gguf.GGUFReader(path).tensors
+    }
+
+
+_EXPERT_STREAM = re.compile(r"\.experts\.(gate|up|down)_proj\.weight$")
+
+
+def expert_spec_name_map(name_map: Mapping[str, str]) -> dict[str, str]:
+    """The name map with routed-expert stream names (``…experts.<proj>.weight``,
+    no expert index) in the ``…experts.0.<proj>.weight`` form the expert-spec
+    reader recognises. The per-expert split keeps each expert's ggml type and
+    bytes, so the stacked tensor infos describe the experts as they load."""
+    return {
+        gguf_name: _EXPERT_STREAM.sub(r".experts.0.\1_proj.weight", hf_name)
+        for gguf_name, hf_name in name_map.items()
     }
 
 
@@ -142,6 +159,16 @@ class Glm5NextGGUFAdapter(BaseGGUFWeightsAdapter):
             " (MTP block)" if is_mtp else "",
         )
         return self.plan.name_map
+
+    def get_moe_expert_specs(
+        self,
+        files: GGUFModelFiles,
+        model_config: ModelConfig,
+        name_map: dict[str, str],
+    ) -> dict[str, GGUFMoEExpertSpec]:
+        return super().get_moe_expert_specs(
+            files, model_config, expert_spec_name_map(name_map)
+        )
 
     def transform_weights(
         self,

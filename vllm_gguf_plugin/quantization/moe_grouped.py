@@ -32,6 +32,7 @@ from collections.abc import Callable
 
 import torch
 from gguf import GGML_QUANT_SIZES, GGMLQuantizationType
+from vllm.model_executor.layers.fused_moe.config import _get_config_dtype_str
 from vllm.model_executor.layers.fused_moe.fused_moe import (
     dispatch_fused_moe_kernel,
     try_get_optimal_moe_config,
@@ -118,9 +119,16 @@ def dequant_grouped_moe(
         (chunk_experts, w13_rows, hidden),
         (chunk_experts, hidden, intermediate),
         top_k,
-        None,
+        _get_config_dtype_str(dtype),
         num_tokens,
     )
+    if dtype == torch.float32:
+        # vLLM's default tiles assume 16-bit operands; fp32 ones need twice the
+        # shared memory and overflow SM8x's 100 KB.
+        config = config | {
+            "BLOCK_SIZE_M": min(config["BLOCK_SIZE_M"], 64),
+            "BLOCK_SIZE_K": min(config["BLOCK_SIZE_K"], 32),
+        }
     compute_type = _COMPUTE_TYPES[dtype]
     expert_index = torch.arange(num_experts, device=x.device, dtype=torch.int32)
     chunk_of_expert = expert_index // chunk_experts

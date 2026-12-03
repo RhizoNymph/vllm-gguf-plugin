@@ -48,11 +48,15 @@ from .. import ops
 #: Scratch budget for one chunk of dequantized experts (activation dtype).
 DEQUANT_CHUNK_BYTES = int(os.environ.get("VLLM_GGUF_MOE_DEQUANT_CHUNK_MB", "256")) << 20
 
-_COMPUTE_TYPES = {
-    torch.bfloat16: tl.bfloat16,
-    torch.float16: tl.float16,
-    torch.float32: tl.float32,
-}
+
+def _compute_type(dtype: torch.dtype):
+    # Looked up at call time: importing the plugin must not need Triton
+    # (CPU-only environments see vLLM's placeholder module).
+    return {
+        torch.bfloat16: tl.bfloat16,
+        torch.float16: tl.float16,
+        torch.float32: tl.float32,
+    }[dtype]
 
 
 def default_chunk_experts(
@@ -196,7 +200,7 @@ def dequant_grouped_moe(
             "BLOCK_SIZE_M": min(config["BLOCK_SIZE_M"], 64),
             "BLOCK_SIZE_K": min(config["BLOCK_SIZE_K"], 32),
         }
-    compute_type = _COMPUTE_TYPES[dtype]
+    compute_type = _compute_type(dtype)
     expert_index = torch.arange(num_experts, device=x.device, dtype=torch.int32)
     chunk_of_expert = expert_index // chunk_experts
     local_expert = expert_index % chunk_experts

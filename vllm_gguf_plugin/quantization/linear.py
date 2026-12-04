@@ -87,6 +87,9 @@ def _fused_mul_mat_gguf(
         return torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     if weight_type in UNQUANTIZED_TYPES:
         return x @ weight.T
+    # The ggml kernels read x as dense rows (row stride == width); a view into
+    # a wider fused projection (e.g. KDA's f_a / g_a slices) is not.
+    x = x.contiguous()
     if x.shape[0] <= mmvq_safe and weight_type in MMVQ_QUANT_TYPES:
         y = ops.ggml_mul_mat_vec_a8(weight, x, weight_type, weight.shape[0])
     elif _prefer_dequant_gemm(x, weight_type):

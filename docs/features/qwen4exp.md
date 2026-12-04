@@ -116,6 +116,47 @@ hyper-connections as above) plus `nextn.eh_proj` [2560, 5120] =
 `mtp.hyper_connection_mixer.*`. The `shared-` variants omit embeddings and
 lm_head (`nextn_shared_target_tensors`). No adapter maps these yet.
 
+## Qwen4 MoE (Qwen4-35B-A3B)
+
+unsloth's `Qwen4-35B-A3B-GGUF` is the same ggml architecture with smaller
+dimensions (hidden 2048, 40 layers, 256 experts top-8, hc_lowrank 256,
+32 GDN value heads). The HF repo `Qwen/Qwen4-35B-A3B` declares
+`model_type: qwen4_moe` / `Qwen4MoeForConditionalGeneration`, which the
+pinned transformers does not know; vLLM's `HFConfigParser` (fork branch
+`feat/qwen4-moe`) rewrites it to a `qwen4_exp` config and keeps the
+architecture. Differences the adapter handles:
+
+* **Architecture.** `qwen4exp_architecture` returns
+  `Qwen4MoeForConditionalGeneration` when the parsed config still lists it
+  (from both `architecture()` and `patch_hf_config`), so vLLM picks its
+  `qwen4` tokenizer mode (native `Qwen4Tokenizer`, needs
+  `--trust-remote-code`). Qwen3.8-Flash-Next keeps `Qwen4ExpFor*`.
+* **Fused tensors.** The newer llama.cpp converter
+  (`_SHARED_INPUT_MERGES`) writes the halves after its own conversions as one
+  tensor, concatenated on the HF output rows:
+
+  | GGUF | placeholder (name map) | split into (rows) |
+  |---|---|---|
+  | `blk.N.attn_qkv_gate.weight` [12288, 2048] | `L linear_attn.in_proj_qkv_gate.weight` | `in_proj_qkv` (2·Hk·Dk + Hv·Dv = 8192), `in_proj_z` (rest) |
+  | `blk.N.ssm_beta_alpha.weight` [64, 2048] | `L linear_attn.in_proj_beta_alpha.weight` | `in_proj_b` (Hv = 32), `in_proj_a` (rest) |
+  | `blk.N.hc_{attn,ffn}_down_inject.weight` [260, 8192] | `L {attn,mlp}_hyper_connection.input_mix_weight_down_inject.weight` | `input_mix_weight_down` (rest), `block_inject_weight` (hc_count = 4) |
+
+  `_split_fused_weights` runs first in `transform_weights`; each half gets the
+  fused tensor's `weight_type` ahead of its data, then the existing
+  conversions (V-head re-grouping, hyper-connection dequantization) apply
+  unchanged. Packed rows are whole, so the split keeps the GGUF type.
+* **MTP block in the main file.** `block_count` 41 with
+  `nextn_predict_layers` 1: `qwen4exp_name_map` skips every `blk.i.*` with
+  `i >= block_count - nextn_predict_layers` (logged). No draft adapter maps
+  it yet.
+* **Shards.** Shard 2 holds only `per_layer_token_embd.weight`
+  [160003584, 128] IQ4_NL (11.5 GB); it stays in pinned host memory under
+  the default engram CPU offload.
+
+Fixtures: `tests/fixtures/qwen4_moe/` (UD-Q4_K_XL headers of both shards,
+repo `config.json`, HF checkpoint names/shapes); tests in
+`tests/test_qwen4_moe_adapter.py`.
+
 ## Storage decisions
 
 * **Hyper-connections** are built with `quant_config=None` (bf16
@@ -140,7 +181,7 @@ lm_head (`nextn_shared_target_tensors`). No adapter maps these yet.
 
 | File | Role |
 |---|---|
-| `vllm_gguf_plugin/weights_adapter/qwen4_exp.py` | `Qwen4ExpGGUFAdapter`, `Qwen4ExpGGUFMetadata`, `validate_qwen4exp_config`, `qwen4exp_name_map` |
+| `vllm_gguf_plugin/weights_adapter/qwen4_exp.py` | `Qwen4ExpGGUFAdapter`, `Qwen4ExpGGUFMetadata`, `validate_qwen4exp_config`, `qwen4exp_name_map`, `qwen4exp_architecture`, `_split_fused_weights` |
 | `vllm_gguf_plugin/quantization/ple_embedding.py` | `GGUFPLEEmbeddingMethod`, `install_qwen4exp_ple_support` (patches `Qwen4ExpPLEEmbeddingMethod.from_quant_config`) |
 | `vllm_gguf_plugin/gguf_compat.py` | registers ggml Q1_0/Q2_0/F8_E4M3 on gguf-py's enum; `transcode_q2_0_to_q4_0` |
 | `vllm_gguf_plugin/weight_utils.py` | Q2_0 transcode, suffix-only `weight_type_name`, zero-copy views for >= 4 GiB tensors |
@@ -152,7 +193,9 @@ lm_head (`nextn_shared_target_tensors`). No adapter maps these yet.
 
 ## Invariants
 
-* Every GGUF tensor maps to an HF checkpoint name, or loading fails.
+* Every GGUF tensor of a trunk block or global maps to an HF checkpoint name
+  (fused tensors via a placeholder split on load), or loading fails; MTP
+  blocks are skipped explicitly.
 * The repo config and the GGUF metadata describe the same model, or
   loading fails before the model is built.
 * All Gemma-style norms (hyper-connection, QSA q/k, indexer q/k, PLE) are

@@ -4,15 +4,19 @@ import glob
 import itertools
 import os
 import re
+import warnings
 from collections.abc import Generator, Iterable
 from pathlib import Path
 
 import gguf
 import numpy as np
 import torch
+from gguf import GGMLQuantizationType
 from huggingface_hub import hf_hub_download, snapshot_download
 from vllm.logger import init_logger
 from vllm.transformers_utils.repo_utils import list_filtered_repo_files
+
+from .gguf_compat import F8_E4M3, Q1_0, Q2_0, transcode_q2_0_to_q4_0
 
 logger = init_logger(__name__)
 
@@ -40,16 +44,31 @@ def download_gguf(
         ignore_patterns=ignore_patterns,
     )
 
-    local_files: list[str] = []
+    matched: set[str] = set()
     for pattern in allow_patterns:
-        local_files.extend(glob.glob(os.path.join(folder, pattern)))
+        # ``snapshot_download`` matched these same patterns with fnmatch against
+        # repo-relative paths, where ``*`` spans ``/``. Plain ``glob`` does not
+        # cross a directory separator, so a quant published in a per-quant
+        # subdirectory was downloaded and then reported as missing. ``**`` with
+        # recursive=True matches zero or more directories, which covers both
+        # layouts.
+        matched.update(glob.glob(os.path.join(folder, "**", pattern), recursive=True))
+
+    # A bare precision quant type such as BF16 also matches ``mmproj-BF16.gguf``.
+    # The projector is resolved separately by ``download_mmproj``; returning it
+    # here would load the vision tower as the backbone.
+    local_files = [
+        path for path in matched if "mmproj" not in os.path.basename(path).lower()
+    ]
 
     if not local_files:
         raise ValueError(
             f"Downloaded GGUF files not found in {folder} for quant_type {quant_type}"
         )
 
-    local_files.sort(key=lambda x: (x.count("-"), x))
+    # Rank on the file name alone: a subdirectory component would otherwise
+    # count towards the shard heuristic and reorder the candidates.
+    local_files.sort(key=lambda path: (os.path.basename(path).count("-"), path))
     return local_files[0]
 
 
@@ -142,6 +161,38 @@ def get_gguf_tensor_names(gguf_files: Iterable[str]) -> set[str]:
     }
 
 
+# Tensors at least this large are yielded as views of the file mapping rather
+# than copied: Qwen4Exp's PLE table alone is 28.8 GB packed.
+_ZERO_COPY_MIN_BYTES = 4 << 30
+
+
+def _mapped_view(weight: np.ndarray) -> torch.Tensor:
+    """A tensor over a read-only GGUF mapping, without copying it.
+
+    Consumers must not write to it in place; slicing and copying out are fine.
+    """
+    with warnings.catch_warnings():
+        # torch warns that it cannot mark the tensor read-only.
+        warnings.filterwarnings("ignore", message=".*not writable.*")
+        return torch.from_numpy(weight)
+
+
+def weight_type_name(name: str) -> str:
+    """Name of the weight-type companion of quantized tensor *name*.
+
+    Only the last ``weight`` is renamed: module names may contain the word
+    too (``input_mix_weight_down.weight``), and renaming every occurrence
+    produces a name no parameter has.
+    """
+    head, sep, tail = name.rpartition("weight")
+    if not sep:
+        raise ValueError(
+            f"Quantized GGUF tensor mapped to {name!r}, which has no 'weight' "
+            "component to carry its weight type"
+        )
+    return f"{head}weight_type{tail}"
+
+
 def gguf_quant_weights_iterator(
     gguf_file: str | Path, gguf_to_hf_name_map: dict[str, str] | None
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
@@ -172,16 +223,26 @@ def gguf_quant_weights_iterator_multi(
                 name = tensor.name
 
             weight_type = tensor.tensor_type
-            if weight_type.name not in _QUANT_TYPES:
-                yield name.replace("weight", "qweight_type"), torch.tensor(weight_type)
-                name = name.replace("weight", "qweight")
-
             weight = tensor.data
+            if weight_type == Q2_0:
+                # No Q2_0 kernels; Q4_0 holds the same values exactly.
+                weight = transcode_q2_0_to_q4_0(weight)
+                weight_type = GGMLQuantizationType.Q4_0
+            elif weight_type in (Q1_0, F8_E4M3):
+                raise NotImplementedError(
+                    f"GGUF tensor {tensor.name} uses ggml type {weight_type.name}, "
+                    "which the GGUF plugin cannot serve yet"
+                )
+            if weight_type.name not in _QUANT_TYPES:
+                yield weight_type_name(name), torch.tensor(weight_type)
+
             if weight_type.name == "BF16" and weight.dtype == np.uint8:
                 weight = weight.view(np.uint16)
                 if reader.byte_order == "S":
                     weight = weight.byteswap()
                 param = torch.tensor(weight).view(torch.bfloat16)
+            elif weight.nbytes >= _ZERO_COPY_MIN_BYTES:
+                param = _mapped_view(weight)
             else:
                 param = torch.tensor(weight)
             yield name, param

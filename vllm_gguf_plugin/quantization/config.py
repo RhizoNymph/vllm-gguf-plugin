@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization import QuantizationMethods
 
     from .layout import GGUFLinearLayout
+    from .moe_expert_spec import GGUFMoEExpertSpec
 
 
 class GGUFConfig(QuantizationConfig):
@@ -36,6 +37,13 @@ class GGUFConfig(QuantizationConfig):
         super().__init__()
         self.unquantized_modules = unquantized_modules or []
         self.linear_layouts: dict[str, GGUFLinearLayout] = {}
+        # ggml type of a Qwen4Exp PLE n-gram table, set by the loader.
+        self.ple_weight_type: int | None = None
+        # Packed expert tensor types/shapes per fused-MoE module prefix, set by
+        # the loader before model init so GGUFMoEMethod can allocate real
+        # (offloadable) expert parameters. Modules without a spec keep the
+        # lazily materialized parameters.
+        self.moe_expert_specs: dict[str, GGUFMoEExpertSpec] = {}
 
     def __repr__(self) -> str:
         return "GGUFConfig()"
@@ -91,7 +99,11 @@ class GGUFConfig(QuantizationConfig):
                 return UnquantizedEmbeddingMethod()
             return GGUFEmbeddingMethod(self)
         if isinstance(layer, RoutedExperts):
-            return GGUFMoEMethod(self, layer.moe_config)
+            return GGUFMoEMethod(
+                self,
+                layer.moe_config,
+                expert_spec=self.moe_expert_specs.get(prefix),
+            )
         return None
 
     def register_linear_layouts(
@@ -103,6 +115,18 @@ class GGUFConfig(QuantizationConfig):
         self.linear_layouts.update(
             (maybe_prefix(prefix, module_name), layout)
             for module_name, layout in layouts.items()
+        )
+
+    def register_moe_expert_specs(
+        self,
+        specs: Mapping[str, "GGUFMoEExpertSpec"],
+        prefix: str = "",
+    ) -> None:
+        """Register expert specs, keyed by fused-MoE module prefix, before
+        model initialization."""
+        self.moe_expert_specs.update(
+            (maybe_prefix(prefix, module_name), spec)
+            for module_name, spec in specs.items()
         )
 
     def apply_vllm_mapper(self, hf_to_vllm_mapper: "WeightsMapper"):
@@ -121,3 +145,7 @@ class GGUFConfig(QuantizationConfig):
             layouts = self.linear_layouts
             mapped_names = hf_to_vllm_mapper.apply_list(list(layouts))
             self.linear_layouts = dict(zip(mapped_names, layouts.values(), strict=True))
+        if self.moe_expert_specs:
+            specs = self.moe_expert_specs
+            mapped_names = hf_to_vllm_mapper.apply_list(list(specs))
+            self.moe_expert_specs = dict(zip(mapped_names, specs.values(), strict=True))

@@ -7,10 +7,6 @@ import torch
 from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
 )
-from vllm.model_executor.layers.fused_moe.activation import (
-    MoEActivation,
-    apply_moe_activation,
-)
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEQuantConfig,
@@ -21,14 +17,16 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from .. import ops
+from .moe_expert_spec import GGUFMoEExpertSpec
+from .moe_kernels import mask_padded_slots as _mask_padded_slots  # noqa: F401
+from .moe_kernels import run_gguf_moe, select_moe_kernel
 from .params import (
     GGUFUninitializedWeightParameter,
     GGUFUninitializedWeightTypeParameter,
+    _gguf_moe_expected_weight_type_loader,
     _gguf_moe_weight_loader,
     _gguf_moe_weight_type_loader,
 )
-from .utils import MMQ_QUANT_TYPES, MMVQ_QUANT_TYPES, logger
 
 
 def _fused_moe_gguf(
@@ -37,100 +35,44 @@ def _fused_moe_gguf(
     w2: torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
-    qweight_type: int,
-    qweight_type2: int,
+    weight_type: int,
+    weight_type2: int,
     activation: str,
+    clamp_limit: float | None = None,
+    swiglu_alpha: float | None = None,
+    swiglu_beta: float | None = None,
+    situ_beta: float | None = None,
+    situ_linear_beta: float | None = None,
+    w1_host_resident: bool = False,
+    w2_host_resident: bool = False,
 ) -> torch.Tensor:
-    activation_enum = MoEActivation.from_str(activation)
-
-    def act(inp: torch.Tensor):
-        d = inp.shape[-1] // 2
-        output_shape = inp.shape[:-1] + (d,)
-        out = torch.empty(output_shape, dtype=inp.dtype, device=inp.device)
-        apply_moe_activation(activation_enum, out, inp)
-        return out
-
-    from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
-
-    out_hidden_states = torch.empty_like(x)
-    if (
-        qweight_type2 in MMQ_QUANT_TYPES
-        and qweight_type in MMQ_QUANT_TYPES
-        and x.shape[0] > 64
-    ):
-        num_tokens, _ = x.shape
-        E, N, _ = w1.shape
-        top_k = topk_ids.shape[1]
-        block_size = ops.ggml_moe_get_block_size(qweight_type)
-
-        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-            topk_ids, block_size, E
-        )
-        out = ops.ggml_moe_a8(
-            x,
-            w1,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            qweight_type,
-            N,
-            top_k,
-            num_tokens,
-        )
-        out = act(out)
-        out = ops.ggml_moe_a8(
-            out,
-            w2,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            qweight_type2,
-            w2.shape[1],
-            1,
-            num_tokens * top_k,
-        )
-        out = out.reshape(num_tokens, top_k, w2.shape[1]).mul_(
-            topk_weights.view(num_tokens, top_k, 1)
-        )
-        ops.moe_sum(out, out_hidden_states)
-    elif qweight_type2 in MMVQ_QUANT_TYPES and qweight_type in MMVQ_QUANT_TYPES:
-        num_tokens, _ = x.shape
-        E, N, _ = w1.shape
-        top_k = topk_ids.shape[1]
-
-        out = ops.ggml_moe_a8_vec(x, w1, topk_ids, top_k, qweight_type, N, num_tokens)
-        out = act(out)
-
-        out = ops.ggml_moe_a8_vec(
-            out, w2, topk_ids, 1, qweight_type2, w2.shape[1], num_tokens * top_k
-        )
-        out = out.reshape(num_tokens, top_k, w2.shape[1]).mul_(
-            topk_weights.view(num_tokens, top_k, 1)
-        )
-        ops.moe_sum(out, out_hidden_states)
-    else:
-        from . import fused_mul_mat_gguf as fused_mul_mat_gguf_op
-
-        logger.warning_once(
-            "There is no support for fast MoE kernel "
-            "for current quantization method. "
-            "Falling back to slow implementation. "
-        )
-        for tok, (w, idx) in enumerate(zip(topk_weights, topk_ids)):
-            inp = x[tok].reshape((1,) + x.shape[1:])
-            current_hidden_state = None
-            for ww, ii in zip(w, idx):
-                out = fused_mul_mat_gguf_op(inp, w1[ii], qweight_type)
-                out = act(out)
-                current_state = fused_mul_mat_gguf_op(out, w2[ii], qweight_type2).mul_(
-                    ww
-                )
-                if current_hidden_state is None:
-                    current_hidden_state = current_state
-                else:
-                    current_hidden_state.add_(current_state)
-            out_hidden_states[tok] = current_hidden_state
-    return out_hidden_states
+    kernel = select_moe_kernel(
+        num_tokens=x.shape[0],
+        top_k=topk_ids.shape[1],
+        num_experts=w1.shape[0],
+        w13_type=weight_type,
+        w2_type=weight_type2,
+        host_resident=w1_host_resident or w2_host_resident,
+        max_weight_bytes=max(w1.nbytes, w2.nbytes),
+    )
+    return run_gguf_moe(
+        kernel,
+        x,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        weight_type,
+        weight_type2,
+        activation,
+        clamp_limit=clamp_limit,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_beta=swiglu_beta,
+        situ_beta=situ_beta,
+        situ_linear_beta=situ_linear_beta,
+        w13_host_resident=w1_host_resident,
+        w2_host_resident=w2_host_resident,
+    )
 
 
 def _fused_moe_gguf_fake(
@@ -139,11 +81,17 @@ def _fused_moe_gguf_fake(
     w2: torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
-    qweight_type: int,
-    qweight_type2: int,
+    weight_type: int,
+    weight_type2: int,
     activation: str,
+    clamp_limit: float | None = None,
+    swiglu_alpha: float | None = None,
+    swiglu_beta: float | None = None,
+    situ_beta: float | None = None,
+    situ_linear_beta: float | None = None,
+    w1_host_resident: bool = False,
+    w2_host_resident: bool = False,
 ) -> torch.Tensor:
-    del w1, w2, topk_weights, topk_ids, qweight_type, qweight_type2, activation
     return torch.empty_like(x)
 
 
@@ -158,6 +106,11 @@ except AttributeError as error:
     raise error
 
 
+def _is_host_resident(param: torch.Tensor) -> bool:
+    """Whether UVA weight offloading left *param* in pinned host memory."""
+    return getattr(param, "_vllm_is_uva_offloaded", False)
+
+
 class GGUFMoEMethod(FusedMoEMethodBase):
     """MoE method for GGUF."""
 
@@ -165,9 +118,11 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         self,
         quant_config,
         moe: FusedMoEConfig,
+        expert_spec: GGUFMoEExpertSpec | None = None,
     ):
         super().__init__(moe)
         self.quant_config = quant_config
+        self.expert_spec = expert_spec
 
     def create_weights(
         self,
@@ -180,10 +135,21 @@ class GGUFMoEMethod(FusedMoEMethodBase):
     ):
         del params_dtype
         base_weight_loader = extra_weight_attrs.pop("weight_loader")
+        if self.expert_spec is not None:
+            self._create_sized_weights(
+                layer,
+                self.expert_spec,
+                num_experts,
+                hidden_size,
+                intermediate_size_per_partition,
+                base_weight_loader,
+                extra_weight_attrs,
+            )
+            return
         tensor_shape = (num_experts, 2 * intermediate_size_per_partition, hidden_size)
-        w13_qweight = GGUFUninitializedWeightParameter(requires_grad=False)
+        w13_weight = GGUFUninitializedWeightParameter(requires_grad=False)
         set_weight_attrs(
-            w13_qweight,
+            w13_weight,
             {
                 "weight_loader": partial(
                     _gguf_moe_weight_loader, layer, base_weight_loader
@@ -194,12 +160,12 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                 "data_container": [],
             },
         )
-        set_weight_attrs(w13_qweight, extra_weight_attrs)
-        layer.register_parameter("w13_qweight", w13_qweight)
+        set_weight_attrs(w13_weight, extra_weight_attrs)
+        layer.register_parameter("w13_weight", w13_weight)
 
-        w13_qweight_type = GGUFUninitializedWeightTypeParameter(requires_grad=False)
+        w13_weight_type = GGUFUninitializedWeightTypeParameter(requires_grad=False)
         set_weight_attrs(
-            w13_qweight_type,
+            w13_weight_type,
             {
                 "weight_loader": _gguf_moe_weight_type_loader,
                 "weight_type": 0,
@@ -208,13 +174,13 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                 "ignore_warning": True,
             },
         )
-        set_weight_attrs(w13_qweight_type, extra_weight_attrs)
-        layer.register_parameter("w13_qweight_type", w13_qweight_type)
+        set_weight_attrs(w13_weight_type, extra_weight_attrs)
+        layer.register_parameter("w13_weight_type", w13_weight_type)
 
         tensor_shape = (num_experts, intermediate_size_per_partition, hidden_size)
-        w2_qweight = GGUFUninitializedWeightParameter(requires_grad=False)
+        w2_weight = GGUFUninitializedWeightParameter(requires_grad=False)
         set_weight_attrs(
-            w2_qweight,
+            w2_weight,
             {
                 "weight_loader": partial(
                     _gguf_moe_weight_loader, layer, base_weight_loader
@@ -225,12 +191,12 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                 "data_container": [],
             },
         )
-        set_weight_attrs(w2_qweight, extra_weight_attrs)
-        layer.register_parameter("w2_qweight", w2_qweight)
+        set_weight_attrs(w2_weight, extra_weight_attrs)
+        layer.register_parameter("w2_weight", w2_weight)
 
-        w2_qweight_type = GGUFUninitializedWeightTypeParameter(requires_grad=False)
+        w2_weight_type = GGUFUninitializedWeightTypeParameter(requires_grad=False)
         set_weight_attrs(
-            w2_qweight_type,
+            w2_weight_type,
             {
                 "weight_loader": _gguf_moe_weight_type_loader,
                 "weight_type": 0,
@@ -239,8 +205,68 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                 "ignore_warning": True,
             },
         )
-        set_weight_attrs(w2_qweight_type, extra_weight_attrs)
-        layer.register_parameter("w2_qweight_type", w2_qweight_type)
+        set_weight_attrs(w2_weight_type, extra_weight_attrs)
+        layer.register_parameter("w2_weight_type", w2_weight_type)
+
+    def _create_sized_weights(
+        self,
+        layer: torch.nn.Module,
+        spec: GGUFMoEExpertSpec,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        base_weight_loader,
+        extra_weight_attrs: dict,
+    ) -> None:
+        """Allocate the packed experts up front from the GGUF expert spec.
+
+        Real tensors at construction time are what lets vLLM's weight
+        offloader move the experts to host memory (and count them against
+        ``--cpu-offload-gb``); lazily materialized parameters would be
+        allocated on the device during loading instead.
+        """
+        tp_size = self.moe.moe_parallel_config.tp_size
+        shapes = {
+            "w13": spec.w13_param_shape(
+                num_experts, intermediate_size_per_partition, hidden_size, tp_size
+            ),
+            "w2": spec.w2_param_shape(
+                num_experts, intermediate_size_per_partition, hidden_size, tp_size
+            ),
+        }
+        types = {"w13": spec.w13.ggml_type, "w2": spec.w2.ggml_type}
+        for name, shape in shapes.items():
+            weight = torch.nn.Parameter(
+                torch.empty(shape, dtype=torch.uint8), requires_grad=False
+            )
+            set_weight_attrs(
+                weight,
+                {
+                    "weight_loader": partial(
+                        _gguf_moe_weight_loader, layer, base_weight_loader
+                    ),
+                    "input_dim": 1,
+                    "output_dim": 0,
+                    "tensor_shape": shape,
+                    "data_container": [],
+                },
+            )
+            set_weight_attrs(weight, extra_weight_attrs)
+            layer.register_parameter(f"{name}_weight", weight)
+
+            weight_type = torch.nn.Parameter(
+                torch.full((1,), types[name], dtype=torch.uint8), requires_grad=False
+            )
+            set_weight_attrs(
+                weight_type,
+                {
+                    "weight_loader": _gguf_moe_expected_weight_type_loader,
+                    "weight_type": types[name],
+                    "ignore_warning": True,
+                },
+            )
+            set_weight_attrs(weight_type, extra_weight_attrs)
+            layer.register_parameter(f"{name}_weight_type", weight_type)
 
     def get_fused_moe_quant_config(
         self, layer: torch.nn.Module
@@ -266,13 +292,21 @@ class GGUFMoEMethod(FusedMoEMethodBase):
 
         from . import fused_moe_gguf as fused_moe_gguf_op
 
+        moe = layer.moe_config
         return fused_moe_gguf_op(
             x,
-            layer.w13_qweight,
-            layer.w2_qweight,
+            layer.w13_weight,
+            layer.w2_weight,
             topk_weights,
             topk_ids,
-            layer.w13_qweight_type.weight_type,
-            layer.w2_qweight_type.weight_type,
+            layer.w13_weight_type.weight_type,
+            layer.w2_weight_type.weight_type,
             layer.activation.value,
+            clamp_limit=moe.swiglu_limit,
+            swiglu_alpha=moe.swiglu_alpha,
+            swiglu_beta=moe.swiglu_beta,
+            situ_beta=moe.activation_situ_beta,
+            situ_linear_beta=moe.activation_situ_linear_beta,
+            w1_host_resident=_is_host_resident(layer.w13_weight),
+            w2_host_resident=_is_host_resident(layer.w2_weight),
         )

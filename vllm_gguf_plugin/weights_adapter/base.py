@@ -10,12 +10,18 @@ from typing import TYPE_CHECKING
 import torch
 
 from ..gguf_files import GGUFModelFiles
+from ..quantization.moe_expert_spec import (
+    build_moe_expert_specs,
+    read_gguf_tensor_infos,
+)
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
     from vllm.config import ModelConfig
 
+    from ..quantization import GGUFConfig
     from ..quantization.layout import GGUFLinearLayout
+    from ..quantization.moe_expert_spec import GGUFMoEExpertSpec
 
 
 GGUFWeight = tuple[str, torch.Tensor]
@@ -65,6 +71,35 @@ class BaseGGUFWeightsAdapter(ABC):
         """Describe layouts required by GGUF linear weights."""
         del files, model_config, name_map
         return {}
+
+    def get_moe_expert_specs(
+        self,
+        files: GGUFModelFiles,
+        model_config: ModelConfig,
+        name_map: dict[str, str],
+    ) -> dict[str, GGUFMoEExpertSpec]:
+        """Describe the packed expert tensors of each fused-MoE module.
+
+        Keys are module prefixes on the HF side of the name map
+        (``model.layers.3.mlp.experts``); the loader registers them on the
+        quant config so ``GGUFMoEMethod`` can allocate real expert parameters
+        at model build time (needed for weight offloading). The default reads
+        the GGUF tensor infos and recognises every tensor mapped to
+        ``<module>.experts.0.{gate,up,gate_up,down}_proj.weight`` (or
+        ``w1``/``w3``/``w2``). Override only when ``transform_weights``
+        changes an expert tensor's ggml type or shape.
+        """
+        del model_config
+        return build_moe_expert_specs(read_gguf_tensor_infos(files.backbone), name_map)
+
+    def configure_quant_config(
+        self,
+        files: GGUFModelFiles,
+        quant_config: GGUFConfig,
+    ) -> None:
+        """Record per-model storage decisions on the quant config before the
+        model is built."""
+        del files, quant_config
 
     def transform_weights(
         self,

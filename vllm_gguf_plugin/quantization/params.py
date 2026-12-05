@@ -9,8 +9,11 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.parameter import BasevLLMParameter
+
+from .moe_expert_spec import GGUFMoESpecError
 
 
 def _clone_loaded_weight(loaded_weight: torch.Tensor) -> torch.Tensor:
@@ -19,15 +22,22 @@ def _clone_loaded_weight(loaded_weight: torch.Tensor) -> torch.Tensor:
     return loaded_weight.detach().clone()
 
 
+def _gguf_replicated_weight_loader(param, loaded_weight: torch.Tensor) -> None:
+    """Replicated linears have no weight_loader_v2, and their v1 loader asserts a
+    shape the lazily shaped GGUF weight does not have yet; nothing is sharded, so
+    the parameter stores the whole tensor."""
+    param._store(loaded_weight)
+
+
 def _resolve_gguf_weight_loader(
     layer: torch.nn.Module,
     fallback_weight_loader=None,
 ):
-    return (
-        layer.weight_loader_v2
-        if hasattr(layer, "weight_loader_v2")
-        else fallback_weight_loader
-    )
+    if hasattr(layer, "weight_loader_v2"):
+        return layer.weight_loader_v2
+    if isinstance(layer, ReplicatedLinear):
+        return _gguf_replicated_weight_loader
+    return fallback_weight_loader
 
 
 def _resolve_gguf_weight_type_loader(
@@ -225,6 +235,31 @@ def _gguf_moe_weight_type_loader(
     return True if return_success else None
 
 
+def _gguf_moe_expected_weight_type_loader(
+    param: Parameter,
+    loaded_weight: torch.Tensor,
+    weight_name: str,
+    shard_id: str,
+    expert_id: int,
+    return_success: bool = False,
+) -> bool | None:
+    """Weight-type loader for experts allocated from a GGUF expert spec.
+
+    The layer was sized for the spec's ggml type, so the checkpoint must
+    match it; a mismatch means the spec and the yielded weights disagree.
+    """
+    del shard_id, expert_id
+    loaded_type = int(loaded_weight.item())
+    if loaded_type != param.weight_type:
+        raise GGUFMoESpecError(
+            f"{weight_name} has ggml type "
+            f"{gguf.GGMLQuantizationType(loaded_type).name}, but its experts "
+            "were allocated for "
+            f"{gguf.GGMLQuantizationType(param.weight_type).name}"
+        )
+    return True if return_success else None
+
+
 class _GGUFParamLoadMixin:
     """Mixin providing GGUF parameter weight loading methods."""
 
@@ -367,25 +402,18 @@ def _materialize_gguf_weight_parameter(
         data = torch.empty(0, dtype=torch.uint8, device=raw_param.device)
     else:
         data = raw_param.data
-    qweight = GGUFWeightParameter(
+    weight = GGUFWeightParameter(
         data=data,
         weight_loader=weight_loader,
         input_dim=raw_param.input_dim,
         output_dim=raw_param.output_dim,
         tensor_shape=raw_param.tensor_shape,
     )
-    # Transfer shard ownership instead of copying the containers. The source
-    # uninitialized parameter can remain referenced by vLLM during loading;
-    # copied lists would therefore retain every GPU shard after the fused
-    # parameter has been materialized and padded.
-    qweight.data_container = raw_param.data_container
-    qweight.shard_id = raw_param.shard_id
-    qweight.shard_id_map = raw_param.shard_id_map
-    raw_param.data_container = []
-    raw_param.shard_id = []
-    raw_param.shard_id_map = {}
+    weight.data_container = list(raw_param.data_container)
+    weight.shard_id = list(raw_param.shard_id)
+    weight.shard_id_map = dict(raw_param.shard_id_map)
     if hasattr(raw_param, "ignore_warning"):
-        qweight.ignore_warning = raw_param.ignore_warning
+        weight.ignore_warning = raw_param.ignore_warning
     # Hand the shard tensors over rather than sharing them: the source param
     # outlives this call, and a second reference to the shards would keep them
     # resident after _create_padded_weight_param builds the concatenated copy,
@@ -393,7 +421,7 @@ def _materialize_gguf_weight_parameter(
     raw_param.data_container.clear()
     raw_param.shard_id.clear()
     raw_param.shard_id_map.clear()
-    layer.register_parameter(param_name, qweight)
+    layer.register_parameter(param_name, weight)
 
 
 def _materialize_gguf_weight_type_parameter(
@@ -414,13 +442,13 @@ def _materialize_gguf_weight_type_parameter(
         data = torch.empty(num_elements, dtype=torch.uint8, device=raw_param.device)
     else:
         data = raw_param.data
-    qweight_type = GGUFWeightTypeParameter(data=data, weight_loader=weight_loader)
-    qweight_type.num_elements = num_elements
-    qweight_type.weight_type = raw_param.weight_type
-    qweight_type.shard_weight_type = dict(raw_param.shard_weight_type)
+    weight_type = GGUFWeightTypeParameter(data=data, weight_loader=weight_loader)
+    weight_type.num_elements = num_elements
+    weight_type.weight_type = raw_param.weight_type
+    weight_type.shard_weight_type = dict(raw_param.shard_weight_type)
     if hasattr(raw_param, "ignore_warning"):
-        qweight_type.ignore_warning = raw_param.ignore_warning
-    layer.register_parameter(param_name, qweight_type)
+        weight_type.ignore_warning = raw_param.ignore_warning
+    layer.register_parameter(param_name, weight_type)
 
 
 class GGUFUninitializedParameter(_GGUFParamLoadMixin, UninitializedParameter):

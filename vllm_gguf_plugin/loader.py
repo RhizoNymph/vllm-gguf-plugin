@@ -38,8 +38,23 @@ from .weights_adapter import BaseGGUFWeightsAdapter, get_weights_adapter
 
 if TYPE_CHECKING:
     from .quantization.layout import GGUFLinearLayout
+    from .quantization.moe_expert_spec import GGUFMoEExpertSpec
 
 logger = init_logger(__name__)
+
+
+def _warn_unloaded_parameters(model: nn.Module, loaded: set[str] | None) -> None:
+    """Log every parameter the checkpoint left untouched (vLLM's default loader
+    raises on these; GGUF adapters map names by hand, so a miss must be loud)."""
+    if loaded is None:
+        return
+    missing = sorted(n for n, _ in model.named_parameters() if n not in loaded)
+    if missing:
+        logger.warning(
+            "GGUF checkpoint did not initialize %d parameters: %s",
+            len(missing),
+            missing,
+        )
 
 
 class GGUFLoadPlan(NamedTuple):
@@ -47,6 +62,7 @@ class GGUFLoadPlan(NamedTuple):
     name_map: dict[str, str]
     unquantized_modules: tuple[str, ...]
     linear_layouts: dict[str, GGUFLinearLayout]
+    moe_expert_specs: dict[str, GGUFMoEExpertSpec]
 
 
 def _revision_for_weights_repo(
@@ -177,8 +193,9 @@ class GGUFModelLoader(BaseModelLoader):
             adapter.extra_unquantized_modules
         )
         linear_layouts = adapter.get_linear_layouts(files, model_config, name_map)
+        moe_expert_specs = adapter.get_moe_expert_specs(files, model_config, name_map)
         return adapter, GGUFLoadPlan(
-            files, name_map, unquantized_modules, linear_layouts
+            files, name_map, unquantized_modules, linear_layouts, moe_expert_specs
         )
 
     def _iter_weights(
@@ -212,6 +229,11 @@ class GGUFModelLoader(BaseModelLoader):
             plan.linear_layouts,
             prefix=prefix,
         )
+        vllm_config.quant_config.register_moe_expert_specs(
+            plan.moe_expert_specs,
+            prefix=prefix,
+        )
+        adapter.configure_quant_config(plan.files, vllm_config.quant_config)
 
         target_device = torch.device(device_config.device)
         with set_default_torch_dtype(model_config.dtype):
@@ -226,8 +248,9 @@ class GGUFModelLoader(BaseModelLoader):
                     vllm_config.quant_config,
                     prefix=prefix,
                 )
-            model.load_weights(
+            loaded = model.load_weights(
                 self._iter_weights(adapter, plan, model_config),
             )
+            _warn_unloaded_parameters(model, loaded)
             process_weights_after_loading(model, model_config, target_device)
         return model

@@ -48,7 +48,9 @@ Overview:
       multimodal/mmproj sidecars. gguf_compat.py teaches gguf-py the ggml
       types it predates (Q1_0/Q2_0/F8_E4M3) and transcodes Q2_0 to Q4_0;
       adapters can record storage decisions on the quant config before the
-      model is built (configure_quant_config).
+      model is built (configure_quant_config). Under pipeline parallelism an
+      adapter can leave other ranks' tensors out of its name map
+      (pipeline.py); the iterator never reads tensors outside the map.
     quantization: >
       quantization/* implements the GGUF quantization backend (linear, MoE,
       embeddings) over ggml block layouts; triton/ and csrc/ hold the
@@ -102,6 +104,19 @@ Features Index:
       - vllm_gguf_plugin.gguf_compat.ensure_new_ggml_types
     depends_on: [model_resolution, hybrid_models]
     doc: docs/features/qwen4exp.md
+  glm5next:
+    description: >
+      Serving unsloth's GLM-5.3-Flash GGUF (ggml glm5-next, mmproj glm5v) on
+      vLLM's Glm5NextForConditionalGeneration: config from
+      zai-org/GLM-5.3-Flash validated against GGUF metadata, exact names per
+      layer kind (KDA / sparse MLA / NextN), kv_b_proj rebuilt from
+      attn_k_b + attn_v_b, dense tensors for modules built unquantized, and
+      per-pipeline-rank tensor selection.
+    entry_points:
+      - vllm_gguf_plugin.weights_adapter.glm5next.Glm5NextGGUFAdapter
+      - vllm_gguf_plugin.pipeline.keep_for_stage
+    depends_on: [model_resolution, hybrid_models]
+    doc: docs/features/glm5next.md
 ```
 
 ## Invariants

@@ -51,6 +51,9 @@ Overview:
       model is built (configure_quant_config), and the loader records every
       fused-MoE layer's packed expert types/shapes there
       (get_moe_expert_specs) so expert parameters exist at construction.
+      model is built (configure_quant_config). Under pipeline parallelism an
+      adapter can leave other ranks' tensors out of its name map
+      (pipeline.py); the iterator never reads tensors outside the map.
     quantization: >
       quantization/* implements the GGUF quantization backend (linear, MoE,
       embeddings) over ggml block layouts; triton/ and csrc/ hold the
@@ -119,6 +122,19 @@ Features Index:
       - vllm_gguf_plugin.quantization.moe_kernels.select_moe_kernel
     depends_on: [model_resolution]
     doc: docs/features/gguf_moe_uva_offload.md
+  glm5next:
+    description: >
+      Serving unsloth's GLM-5.3-Flash GGUF (ggml glm5-next, mmproj glm5v) on
+      vLLM's Glm5NextForConditionalGeneration: config from
+      zai-org/GLM-5.3-Flash validated against GGUF metadata, exact names per
+      layer kind (KDA / sparse MLA / NextN), kv_b_proj rebuilt from
+      attn_k_b + attn_v_b, dense tensors for modules built unquantized, and
+      per-pipeline-rank tensor selection.
+    entry_points:
+      - vllm_gguf_plugin.weights_adapter.glm5next.Glm5NextGGUFAdapter
+      - vllm_gguf_plugin.pipeline.keep_for_stage
+    depends_on: [model_resolution, hybrid_models]
+    doc: docs/features/glm5next.md
 ```
 
 ## Invariants

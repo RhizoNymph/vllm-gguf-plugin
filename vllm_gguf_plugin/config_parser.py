@@ -45,7 +45,12 @@ logger = init_logger(__name__)
 
 # GGUF architectures whose config cannot be rebuilt from metadata: the file
 # omits fields the vLLM model needs, so the HF repo has to supply it.
-_CONFIG_REPOS = {"qwen4exp": "Qwen/Qwen3.8-Flash-Next"}
+_CONFIG_REPOS = {
+    "qwen4exp": "Qwen/Qwen3.8-Flash-Next",
+    "glm5-next": "zai-org/GLM-5.3-Flash",
+    # unsloth's GLM-5.3-Flash shard 1 before its 2026-10-05 key rename
+    "glm5next": "zai-org/GLM-5.3-Flash",
+}
 
 
 def _reject_config_from_metadata_only(gguf_file: str) -> None:

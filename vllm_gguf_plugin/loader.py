@@ -43,6 +43,20 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _warn_unloaded_parameters(model: nn.Module, loaded: set[str] | None) -> None:
+    """Log every parameter the checkpoint left untouched (vLLM's default loader
+    raises on these; GGUF adapters map names by hand, so a miss must be loud)."""
+    if loaded is None:
+        return
+    missing = sorted(n for n, _ in model.named_parameters() if n not in loaded)
+    if missing:
+        logger.warning(
+            "GGUF checkpoint did not initialize %d parameters: %s",
+            len(missing),
+            missing,
+        )
+
+
 class GGUFLoadPlan(NamedTuple):
     files: GGUFModelFiles
     name_map: dict[str, str]
@@ -234,8 +248,9 @@ class GGUFModelLoader(BaseModelLoader):
                     vllm_config.quant_config,
                     prefix=prefix,
                 )
-            model.load_weights(
+            loaded = model.load_weights(
                 self._iter_weights(adapter, plan, model_config),
             )
+            _warn_unloaded_parameters(model, loaded)
             process_weights_after_loading(model, model_config, target_device)
         return model

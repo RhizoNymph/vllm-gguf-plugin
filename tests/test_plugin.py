@@ -651,3 +651,29 @@ def test_tied_lm_head_has_no_bias():
     lm_head = GGUFEmbeddingMethod.tie_weights(None, torch.nn.Module(), embed_tokens)
     assert lm_head is embed_tokens
     assert lm_head.bias is None
+
+
+def test_gguf_replicated_linear_loads_through_its_param_weight_loader(monkeypatch):
+    # ReplicatedLinear has no weight_loader_v2; its v1 loader asserts the
+    # parameter's shape, which a lazily shaped GGUF weight does not have yet.
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+
+    register()
+    monkeypatch.setattr(parameter_module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(
+        parameter_module, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    quant_config = OOTGGUFConfig.from_config({})
+    layer = ReplicatedLinear(
+        4, 6, bias=False, quant_config=quant_config, disable_tp=True
+    )
+
+    layer.weight.weight_loader(layer.weight, 5 * torch.ones((6, 4), dtype=torch.uint8))
+    layer.weight_type.weight_loader(
+        layer.weight_type, torch.tensor(8, dtype=torch.uint8)
+    )
+    layer.quant_method.process_weights_after_loading(layer)
+
+    assert tuple(layer.weight.shape) == (6, 4)
+    assert int(layer.weight.sum()) == 5 * 24
+    assert layer.weight_type.weight_type == 8

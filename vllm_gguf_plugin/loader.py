@@ -38,6 +38,7 @@ from .weights_adapter import BaseGGUFWeightsAdapter, get_weights_adapter
 
 if TYPE_CHECKING:
     from .quantization.layout import GGUFLinearLayout
+    from .quantization.moe_expert_spec import GGUFMoEExpertSpec
 
 logger = init_logger(__name__)
 
@@ -47,6 +48,7 @@ class GGUFLoadPlan(NamedTuple):
     name_map: dict[str, str]
     unquantized_modules: tuple[str, ...]
     linear_layouts: dict[str, GGUFLinearLayout]
+    moe_expert_specs: dict[str, GGUFMoEExpertSpec]
 
 
 def _revision_for_weights_repo(
@@ -177,8 +179,9 @@ class GGUFModelLoader(BaseModelLoader):
             adapter.extra_unquantized_modules
         )
         linear_layouts = adapter.get_linear_layouts(files, model_config, name_map)
+        moe_expert_specs = adapter.get_moe_expert_specs(files, model_config, name_map)
         return adapter, GGUFLoadPlan(
-            files, name_map, unquantized_modules, linear_layouts
+            files, name_map, unquantized_modules, linear_layouts, moe_expert_specs
         )
 
     def _iter_weights(
@@ -210,6 +213,10 @@ class GGUFModelLoader(BaseModelLoader):
         vllm_config.quant_config.unquantized_modules.extend(plan.unquantized_modules)
         vllm_config.quant_config.register_linear_layouts(
             plan.linear_layouts,
+            prefix=prefix,
+        )
+        vllm_config.quant_config.register_moe_expert_specs(
+            plan.moe_expert_specs,
             prefix=prefix,
         )
         adapter.configure_quant_config(plan.files, vllm_config.quant_config)

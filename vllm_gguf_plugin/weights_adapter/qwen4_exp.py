@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen3.8-Flash-Next (ggml ``qwen4exp``) GGUF -> vLLM ``Qwen4Exp``.
+"""Qwen3.8-Flash-Next and Qwen4 MoE (ggml ``qwen4exp``) GGUF -> vLLM ``Qwen4Exp``.
 
 Qwen4Exp keeps Qwen3.5's gated delta net and MoE, and adds hyper-connections
 in place of every layer norm, QSA sparse attention with an indexer on the
@@ -46,6 +46,19 @@ QWEN4EXP_ARCHITECTURES = {
     "qwen4_exp_text": "Qwen4ExpForCausalLM",
 }
 
+# HF ``qwen4_moe`` repos (Qwen4-35B-A3B) are parsed by vLLM into a
+# ``qwen4_exp`` config but keep this architecture, which selects vLLM's
+# native Qwen4 tokenizer mode. It must survive the adapter.
+QWEN4_MOE_ARCHITECTURE = "Qwen4MoeForConditionalGeneration"
+
+
+def qwen4exp_architecture(config: PretrainedConfig) -> str | None:
+    if config.model_type == "qwen4_exp" and QWEN4_MOE_ARCHITECTURE in (
+        getattr(config, "architectures", None) or ()
+    ):
+        return QWEN4_MOE_ARCHITECTURE
+    return QWEN4EXP_ARCHITECTURES.get(config.model_type)
+
 # Per-block GGUF tensor -> HF name below ``layers.N.``. Exact names, not
 # substrings: several GGUF names are substrings of others (``attn_norm`` of
 # ``hc_attn_norm``, ``ssm_a`` of ``ssm_alpha``).
@@ -74,6 +87,17 @@ _LAYER_TENSORS: dict[str, str] = {
     "indexer.k_proj.weight": "self_attn.indexer.index_k_proj.weight",
     "indexer.q_norm.weight": "self_attn.indexer.q_layernorm.weight",
     "indexer.k_norm.weight": "self_attn.indexer.k_layernorm.weight",
+    # Newer converters write matmuls sharing an input as one ``[a | b]``
+    # tensor (output rows); these placeholders are split by
+    # ``_split_fused_weights`` before any other conversion.
+    "attn_qkv_gate.weight": "linear_attn.in_proj_qkv_gate.weight",
+    "ssm_beta_alpha.weight": "linear_attn.in_proj_beta_alpha.weight",
+    "hc_attn_down_inject.weight": (
+        "attn_hyper_connection.input_mix_weight_down_inject.weight"
+    ),
+    "hc_ffn_down_inject.weight": (
+        "mlp_hyper_connection.input_mix_weight_down_inject.weight"
+    ),
     # gated delta net, as in Qwen3.5
     "attn_qkv.weight": "linear_attn.in_proj_qkv.weight",
     "attn_gate.weight": "linear_attn.in_proj_z.weight",
@@ -131,6 +155,87 @@ _EXTRA_ZERO_CENTRED_NORMS = (
 )
 
 _PLE_TABLE_SUFFIX = "ple.ple_embedding.ngram_embedding.weight"
+
+# Fused placeholder suffix -> (first rows, last rows) HF suffixes.
+_FUSED_TENSORS: dict[str, tuple[str, str]] = {
+    "linear_attn.in_proj_qkv_gate.weight": (
+        "linear_attn.in_proj_qkv.weight",
+        "linear_attn.in_proj_z.weight",
+    ),
+    "linear_attn.in_proj_beta_alpha.weight": (
+        "linear_attn.in_proj_b.weight",
+        "linear_attn.in_proj_a.weight",
+    ),
+    "attn_hyper_connection.input_mix_weight_down_inject.weight": (
+        "attn_hyper_connection.input_mix_weight_down.weight",
+        "attn_hyper_connection.block_inject_weight.weight",
+    ),
+    "mlp_hyper_connection.input_mix_weight_down_inject.weight": (
+        "mlp_hyper_connection.input_mix_weight_down.weight",
+        "mlp_hyper_connection.block_inject_weight.weight",
+    ),
+}
+
+
+def _fused_split(name: str) -> tuple[str, str, str] | None:
+    """``(suffix, first, second)`` HF names for a fused placeholder."""
+    for suffix, (first, second) in _FUSED_TENSORS.items():
+        if name.endswith(suffix):
+            base = name.removesuffix(suffix)
+            return suffix, base + first, base + second
+    return None
+
+
+def _first_rows(suffix: str, text_config: PretrainedConfig, total: int) -> int:
+    """Rows of the first half of a fused tensor with ``total`` rows."""
+    if suffix == "linear_attn.in_proj_qkv_gate.weight":
+        return (
+            2 * text_config.linear_num_key_heads * text_config.linear_key_head_dim
+            + text_config.linear_num_value_heads * text_config.linear_value_head_dim
+        )
+    if suffix == "linear_attn.in_proj_beta_alpha.weight":
+        return text_config.linear_num_value_heads
+    # hyper-connection [down | inject]: one inject row per stream.
+    return total - text_config.hc_count
+
+
+def _split_fused_weights(
+    weights: Iterable[GGUFWeight], text_config: PretrainedConfig
+) -> Iterable[GGUFWeight]:
+    """Split ``[a | b]`` GGUF tensors into their two HF tensors.
+
+    Rows of packed and dense tensors alike are whole, so a row split keeps
+    the GGUF type; each half gets its own ``weight_type`` companion ahead of
+    its data, as the iterator yields them.
+    """
+    pending_types: dict[str, torch.Tensor] = {}
+    for name, weight in weights:
+        if name.endswith(".weight_type"):
+            base = name.removesuffix("_type")
+            if _fused_split(base) is not None:
+                pending_types[base] = weight
+                continue
+            yield name, weight
+            continue
+        split = _fused_split(name)
+        if split is None:
+            yield name, weight
+            continue
+        suffix, first, second = split
+        rows = _first_rows(suffix, text_config, weight.shape[0])
+        if not 0 < rows < weight.shape[0]:
+            raise ValueError(
+                f"{name}: cannot split {weight.shape[0]} rows at {rows}"
+            )
+        weight_type = pending_types.pop(name, None)
+        for half_name, half in ((first, weight[:rows]), (second, weight[rows:])):
+            if weight_type is not None:
+                yield half_name + "_type", weight_type
+            yield half_name, half
+    if pending_types:
+        raise RuntimeError(
+            f"qwen4exp GGUF weight types without data: {sorted(pending_types)}"
+        )
 
 
 def _ints(value: Any) -> tuple[int, ...]:
@@ -292,7 +397,16 @@ def qwen4exp_name_map(
     vision_mapper = build_qwen35_vision_mapper()
     name_map: dict[str, str] = {}
     unmapped: list[str] = []
+    # Blocks past the trunk are MTP heads (Qwen4 GGUFs ship them in the main
+    # file); the target model does not load them.
+    num_trunk_layers = int(meta.get("block_count", 0)) - int(
+        meta.get("nextn_predict_layers", 0)
+    )
+    skipped_mtp: list[str] = []
     for name in tensor_names:
+        if name.startswith("blk.") and int(name.split(".", 2)[1]) >= num_trunk_layers:
+            skipped_mtp.append(name)
+            continue
         hf_name: str | None = None
         if name.startswith(("v.", "mm.")):
             mapped = vision_mapper.apply_list([name])[0]
@@ -313,6 +427,12 @@ def qwen4exp_name_map(
     if unmapped:
         raise ValueError(
             f"No HF name for {len(unmapped)} qwen4exp GGUF tensor(s): {unmapped}"
+        )
+    if skipped_mtp:
+        logger.info(
+            "qwen4exp GGUF: skipping %d MTP tensor(s) of blocks >= %d",
+            len(skipped_mtp),
+            num_trunk_layers,
         )
     return name_map
 
@@ -350,7 +470,7 @@ class Qwen4ExpGGUFAdapter(Qwen35GGUFAdapter):
 
     @classmethod
     def architecture(cls, config) -> str | None:
-        return QWEN4EXP_ARCHITECTURES.get(config.model_type)
+        return qwen4exp_architecture(config)
 
     def _load_metadata(self, files: GGUFModelFiles) -> Qwen4ExpGGUFMetadata:
         if self.metadata is None:
@@ -378,7 +498,7 @@ class Qwen4ExpGGUFAdapter(Qwen35GGUFAdapter):
                 "language-only with --hf-overrides "
                 "'{\"language_model_only\": true}'."
             )
-        hf_config.architectures = [QWEN4EXP_ARCHITECTURES[hf_config.model_type]]
+        hf_config.architectures = [qwen4exp_architecture(hf_config)]
         return hf_config
 
     def build_name_map(
@@ -465,8 +585,12 @@ class Qwen4ExpGGUFAdapter(Qwen35GGUFAdapter):
         weights: Iterable[GGUFWeight],
         model_config: ModelConfig,
     ) -> Iterable[GGUFWeight]:
+        text_config = model_config.hf_config.get_text_config()
         yield from super().transform_weights(
-            self._qwen4exp_weights(weights, model_config), model_config
+            self._qwen4exp_weights(
+                _split_fused_weights(weights, text_config), model_config
+            ),
+            model_config,
         )
 
     def configure_quant_config(

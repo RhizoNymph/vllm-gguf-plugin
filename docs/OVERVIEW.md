@@ -96,11 +96,13 @@ Features Index:
     doc: docs/features/tokenizer_added_tokens.md
   qwen4exp:
     description: >
-      Serving unsloth's Qwen3.8-Flash-Next GGUF (ggml qwen4exp) on vLLM's
-      Qwen4Exp: config from the HF repo validated against GGUF metadata,
-      hyper-connection / QSA indexer / PLE mapping, the PLE n-gram table kept
-      packed in its GGUF type, the mmproj vision tower, and ggml Q2_0 served
-      as exact Q4_0.
+      Serving unsloth's Qwen3.8-Flash-Next and Qwen4-35B-A3B GGUFs (ggml
+      qwen4exp) on vLLM's Qwen4Exp: config from the HF repo validated against
+      GGUF metadata, hyper-connection / QSA indexer / PLE mapping, newer
+      converters' fused [a | b] tensors split back into HF tensors, in-file MTP
+      blocks skipped, the Qwen4 MoE architecture kept (it selects vLLM's
+      native qwen4 tokenizer mode), the PLE n-gram table kept packed in its
+      GGUF type, the mmproj vision tower, and ggml Q2_0 served as exact Q4_0.
     entry_points:
       - vllm_gguf_plugin.weights_adapter.qwen4_exp.Qwen4ExpGGUFAdapter
       - vllm_gguf_plugin.quantization.ple_embedding.install_qwen4exp_ple_support

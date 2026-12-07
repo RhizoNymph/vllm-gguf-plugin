@@ -318,19 +318,18 @@ def test_mma_serves_i_quants(quant_type):
     assert ops.ggml_moe_mma_available(quant_type)
 
 
-def test_flash_next_decode_shapes_stay_on_vec():
-    # Qwen3.8-Flash-Next: 512 experts, top-10, IQ2_S/IQ4_NL experts; its
-    # largest captured decode batch (max_num_seqs 4 with a 2-token draft) is 12.
-    shape = dict(top_k=10, num_experts=512, w13_type=T.IQ2_S, w2_type=T.IQ4_NL)
-    for n in (1, 4, 8, 12, 37):
-        assert (
-            select_moe_kernel(n, **shape, host_resident=False, mma_available=True)
-            == GGUFMoEKernel.VEC
-        )
-    assert (
-        select_moe_kernel(38, **shape, host_resident=False, mma_available=True)
-        == GGUFMoEKernel.MMA
-    )
+def test_i_quants_switch_to_mma_later_than_k_quants():
+    # Qwen3.8-Flash-Next: 512 experts, top-10, IQ2_S/IQ4_NL experts. Its
+    # largest captured decode batch (max_num_seqs 4 with a 2-token draft) is
+    # 12; vec beats mma up to ~70 tokens (1.4 routes per expert) on its layers.
+    shape = dict(top_k=10, num_experts=512, host_resident=False, mma_available=True)
+    iq = dict(w13_type=T.IQ2_S, w2_type=T.IQ4_NL)
+    for n in (1, 4, 8, 12, 71):
+        assert select_moe_kernel(n, **shape, **iq) == GGUFMoEKernel.VEC
+    assert select_moe_kernel(72, **shape, **iq) == GGUFMoEKernel.MMA
+    # One i-quant side is enough to move the switch (Q2_0 layers: IQ + Q4_0).
+    assert select_moe_kernel(60, **shape, w13_type=T.IQ2_S, w2_type=T.Q4_0) == GGUFMoEKernel.VEC
+    assert select_moe_kernel(60, **shape, w13_type=T.Q4_K, w2_type=T.Q5_K) == GGUFMoEKernel.MMA
 
 
 def _q4_blocks(rows, cols, rng):
@@ -370,7 +369,8 @@ def test_pad_for_mma_adds_a_zeroed_tail_once():
     padded = pad_for_mma(packed, T.IQ4_NL)
     assert has_mma_tail(padded, T.IQ4_NL)
     assert padded.shape == packed.shape and torch.equal(padded, packed)
-    storage = torch.frombuffer(padded.untyped_storage(), dtype=torch.uint8)
+    store = padded.untyped_storage()
+    storage = torch.empty(0, dtype=torch.uint8).set_(store, 0, (store.nbytes(),))
     assert storage[packed.numel():].eq(0).all()
     assert pad_for_mma(padded, T.IQ4_NL) is padded
 

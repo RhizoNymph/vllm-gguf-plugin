@@ -607,3 +607,183 @@ class Qwen4ExpGGUFAdapter(Qwen35GGUFAdapter):
                     quant_config.ple_weight_type = int(tensor.tensor_type)
                     install_qwen4exp_ple_support()
                     return
+
+
+# ----------------------------------------------------------------------- MTP
+
+QWEN4EXP_MTP_MODEL_TYPE = "qwen4_exp_mtp"
+QWEN4EXP_MTP_ARCHITECTURE = "Qwen4ExpMTP"
+
+# ``nextn.*`` tensors of the MTP block -> HF names under ``mtp.``. llama.cpp
+# writes ``eh_proj = [fc_embedding | fc_hidden]`` along the input columns
+# (``convert_hf_to_gguf`` qwen4exp: ``torch.cat([fc_embedding, fc_hidden],
+# dim=1)``); the placeholder below is split back into the two projections.
+_MTP_EH_PLACEHOLDER = "mtp.fc_embedding_hidden.weight"
+_MTP_NEXTN_TENSORS: dict[str, str] = {
+    "nextn.eh_proj.weight": _MTP_EH_PLACEHOLDER,
+    "nextn.enorm.weight": "mtp.pre_fc_norm_embedding.weight",
+    "nextn.hnorm.weight": "mtp.pre_fc_norm_hidden.weight",
+    "nextn.hc_head_norm.weight": "mtp.hyper_connection_mixer.hc_norm.weight",
+    "nextn.hc_head_down.weight": (
+        "mtp.hyper_connection_mixer.input_mix_weight_down.weight"
+    ),
+    "nextn.hc_head_up.weight": "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+}
+# Gemma norms the converter stored with ``+1`` that the ``*norm.weight`` rule
+# misses (``hc_head_norm`` -> ``hc_norm.weight`` is caught by it).
+_MTP_ZERO_CENTRED_NORMS = (
+    "mtp.pre_fc_norm_embedding.weight",
+    "mtp.pre_fc_norm_hidden.weight",
+)
+
+
+def qwen4exp_mtp_name_map(
+    tensor_names: Iterable[str], meta: Qwen4ExpGGUFMetadata
+) -> dict[str, str]:
+    """Map the MTP block (``blk.<trunk>.*``) and the input embedding.
+
+    HF names keep the GGUF block index (``mtp.layers.40.``): vLLM builds the
+    draft layer with that prefix, and the quant config's unquantized modules
+    and expert specs are looked up by it. ``transform_weights`` renames them
+    to the checkpoint's ``mtp.layers.0.`` for ``load_weights``. ``output``
+    is not mapped: the draft shares the target's LM head (same PP stage).
+    The input embedding is loaded because under pipeline parallelism the
+    draft runs on the last stage, which has no target embedding.
+    """
+    num_mtp = int(meta.get("nextn_predict_layers", 0))
+    if num_mtp != 1:
+        raise NotImplementedError(
+            f"qwen4exp GGUF with {num_mtp} MTP blocks: exactly one is supported"
+        )
+    block = int(meta["block_count"]) - 1
+    prefix = f"blk.{block}."
+    name_map: dict[str, str] = {}
+    unmapped: list[str] = []
+    for name in tensor_names:
+        if name == "token_embd.weight":
+            name_map[name] = "embed_tokens.weight"
+            continue
+        if not name.startswith(prefix):
+            continue
+        rest = name.removeprefix(prefix)
+        if rest in _MTP_NEXTN_TENSORS:
+            name_map[name] = _MTP_NEXTN_TENSORS[rest]
+        elif rest in _LAYER_TENSORS:
+            name_map[name] = f"mtp.layers.{block}.{_LAYER_TENSORS[rest]}"
+        else:
+            unmapped.append(name)
+    if unmapped:
+        raise ValueError(
+            f"No HF name for {len(unmapped)} qwen4exp MTP tensor(s): {unmapped}"
+        )
+    if _MTP_EH_PLACEHOLDER not in name_map.values():
+        raise ValueError(f"qwen4exp GGUF has no {prefix}nextn.eh_proj.weight")
+    return name_map
+
+
+def _split_mtp_eh_proj(
+    weights: Iterable[GGUFWeight], hidden_size: int
+) -> Iterable[GGUFWeight]:
+    """Split ``eh_proj`` columns into ``fc_embedding`` and ``fc_hidden``.
+
+    Columns are the packed row's blocks, so the first half of each row's
+    bytes is ``fc_embedding`` for any ggml type whose block size divides
+    ``hidden_size``; both halves keep the GGUF type.
+    """
+    pending_type: torch.Tensor | None = None
+    halves = ("mtp.fc_embedding.weight", "mtp.fc_hidden.weight")
+    for name, weight in weights:
+        if name == _MTP_EH_PLACEHOLDER + "_type":
+            pending_type = weight
+            continue
+        if name != _MTP_EH_PLACEHOLDER:
+            yield name, weight
+            continue
+        if pending_type is None:
+            cols = weight.shape[1] // 2
+            parts = (weight[:, :cols], weight[:, cols:])
+        else:
+            block, block_bytes = gguf.GGML_QUANT_SIZES[
+                GGMLQuantizationType(int(pending_type))
+            ]
+            if hidden_size % block:
+                raise ValueError(
+                    f"eh_proj: {block}-wide blocks do not split at {hidden_size}"
+                )
+            cut = hidden_size // block * block_bytes
+            if weight.shape[1] != 2 * cut:
+                raise ValueError(
+                    f"eh_proj: {weight.shape[1]} bytes per row, expected {2 * cut}"
+                )
+            parts = (weight[:, :cut], weight[:, cut:])
+        for half_name, half in zip(halves, parts, strict=True):
+            if pending_type is not None:
+                yield half_name + "_type", pending_type
+            yield half_name, half.contiguous()
+
+
+class Qwen4ExpMtpGGUFAdapter(Qwen4ExpGGUFAdapter):
+    """The single MTP block of a qwen4exp GGUF as vLLM's ``Qwen4ExpMTP`` draft."""
+
+    @classmethod
+    def matches(cls, config) -> bool:
+        return config.model_type == QWEN4EXP_MTP_MODEL_TYPE
+
+    @classmethod
+    def architecture(cls, config) -> str | None:
+        del config
+        return QWEN4EXP_MTP_ARCHITECTURE
+
+    def __init__(self) -> None:
+        super().__init__()
+        # The LM head is shared from the target after loading.
+        self.extra_unquantized_modules = (
+            *Qwen4ExpGGUFAdapter.extra_unquantized_modules,
+            "lm_head",
+        )
+
+    def patch_hf_config(
+        self,
+        files: GGUFModelFiles,
+        hf_config: PretrainedConfig,
+    ) -> PretrainedConfig:
+        validate_qwen4exp_config(
+            self._load_metadata(files), hf_config.get_text_config()
+        )
+        hf_config.architectures = [QWEN4EXP_MTP_ARCHITECTURE]
+        return hf_config
+
+    def build_name_map(
+        self,
+        files: GGUFModelFiles,
+        model_config: ModelConfig,
+    ) -> dict[str, str]:
+        del model_config
+        tensor_names = sorted(get_gguf_tensor_names(files.backbone))
+        name_map = qwen4exp_mtp_name_map(tensor_names, self._load_metadata(files))
+        logger.info("qwen4exp GGUF: loading the MTP draft (%d tensors)", len(name_map))
+        return name_map
+
+    def _ple_constants(self, backbone: str) -> Iterable[GGUFWeight]:
+        del backbone  # the draft runs without PLE
+        return ()
+
+    def configure_quant_config(
+        self,
+        files: GGUFModelFiles,
+        quant_config: GGUFConfig,
+    ) -> None:
+        del files, quant_config  # no PLE table in the draft
+
+    def transform_weights(
+        self,
+        weights: Iterable[GGUFWeight],
+        model_config: ModelConfig,
+    ) -> Iterable[GGUFWeight]:
+        text_config = model_config.hf_config.get_text_config()
+        block_prefix = f"mtp.layers.{text_config.num_hidden_layers}."
+        weights = _split_mtp_eh_proj(weights, text_config.hidden_size)
+        for name, weight in super().transform_weights(weights, model_config):
+            if name in _MTP_ZERO_CENTRED_NORMS:
+                weight = weight - 1
+            yield name.replace(block_prefix, "mtp.layers.0.", 1), weight

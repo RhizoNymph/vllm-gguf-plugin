@@ -48,12 +48,25 @@ HOST_GROUPED_ROUTES_PER_EXPERT = 1.0
 #: vec 0.187 ms per token, grouped ~57 ms + 1.5 us per token, crossover near
 #: 310 tokens = 8.6 routes per expert.
 RESIDENT_GROUPED_ROUTES_PER_EXPERT = 9.0
-#: Device-resident standard/K-quant experts use MMQ above this many tokens.
+#: Without the MMA kernels (pre-Turing, or a type they lack), device-resident
+#: standard/K-quant experts use the DP4A MMQ above this many tokens.
 MMQ_MIN_TOKENS = 64
 #: ...and switch from MMQ to the grouped path at this many routes per expert
 #: (Q4_K/Q6_K, 200 experts, 4096x2048: MMQ 0.066 ms per token, grouped ~41 ms
 #: flat; crossover near 600 tokens = 24 routes per expert).
 MMQ_GROUPED_ROUTES_PER_EXPERT = 24.0
+#: With the tensor-core MMA kernels available (sm_75+, standard/K quants),
+#: device-resident experts use them from this many routes per expert...
+#: Qwen4-35B-A3B on a 3090 (256 experts, top-8; ms per layer, CUDA graphs):
+#: 16 tokens vec 0.42-0.49 / mma 0.50-0.54, 24 tokens vec 0.62-0.72 /
+#: mma 0.63-0.68, 32 tokens vec 0.84-0.95 / mma 0.69-0.77.
+MMA_MIN_ROUTES_PER_EXPERT = 0.75
+#: ...up to this many, where dequantizing every expert once pays off: same
+#: layers, 4096 tokens (128 routes/expert) mma 5.6-5.9 / grouped 6.0-6.1,
+#: 5120 (160) mma 6.8-7.3 / grouped 7.0, 6144 (192) mma 7.6-8.1 / grouped
+#: 7.0-7.2. MMA's cost grows in steps of one 128-route tile per expert, the
+#: grouped path's dequantization is a fixed cost.
+MMA_GROUPED_ROUTES_PER_EXPERT = 144.0
 #: ggml_moe_a8 (CUDA MMQ) addresses the stacked experts with 32-bit offsets
 #: and faults on larger tensors; the grouped path slices them per chunk.
 MMQ_MAX_WEIGHT_BYTES = (1 << 31) - 1
@@ -75,9 +88,12 @@ def select_moe_kernel(
     w2_type: int,
     host_resident: bool,
     max_weight_bytes: int = 0,
+    mma_available: bool = False,
 ) -> GGUFMoEKernel:
     """Pick the kernel path; ``max_weight_bytes`` is the larger of the two
-    stacked expert tensors' sizes."""
+    stacked expert tensors' sizes, ``mma_available`` whether the tensor-core
+    MoE kernels serve both expert types on this device
+    (``ops.ggml_moe_mma_available``)."""
     types = {int(w13_type), int(w2_type)}
     if not types <= {int(t) for t in MMVQ_QUANT_TYPES}:
         return GGUFMoEKernel.NAIVE
@@ -85,6 +101,12 @@ def select_moe_kernel(
     if host_resident:
         if routes_per_expert >= HOST_GROUPED_ROUTES_PER_EXPERT:
             return GGUFMoEKernel.DEQUANT_GROUPED
+        return GGUFMoEKernel.VEC
+    if mma_available:
+        if routes_per_expert >= MMA_GROUPED_ROUTES_PER_EXPERT:
+            return GGUFMoEKernel.DEQUANT_GROUPED
+        if routes_per_expert >= MMA_MIN_ROUTES_PER_EXPERT:
+            return GGUFMoEKernel.MMA
         return GGUFMoEKernel.VEC
     if types <= {int(t) for t in MMQ_QUANT_TYPES} and num_tokens > MMQ_MIN_TOKENS:
         if (
@@ -135,6 +157,10 @@ def make_activation(
         apply_moe_activation(activation_enum, out, inp, activation_config=config)
         return out
 
+    # Plain silu(gate) * up, which the MMA path fuses into its quantization.
+    act.fused_silu_and_mul = (
+        activation_enum == MoEActivation.SILU and clamp_limit is None
+    )
     return act
 
 
@@ -183,19 +209,24 @@ def _mmq(x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act):
     return _reduce_slots(out, topk_weights, num_tokens, top_k)
 
 
-#: Tokens per ggml_moe_mma_route call. Larger batches run in chunks: the
-#: routing helper keeps one 4-byte entry per token in shared memory (about 24k
-#: tokens fit on sm_86).
+#: Tokens per MMA call; larger batches run in chunks. The vendored kernel
+#: indexes its output and quantized activations with 32-bit offsets
+#: (``routes * max(rows, K)`` must stay below 2**31).
 MMA_MAX_CHUNK_TOKENS = 16384
 
 
 def _mma_chunk(x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act):
     top_k = topk_ids.shape[1]
     route = ops.ggml_moe_mma_route(topk_ids, w13.shape[0])
-    # Both GEMMs return fp32 rows per route; the activation runs on them in
-    # fp32 and the down GEMM quantizes them straight from there.
-    h = act(ops.ggml_moe_mma(x, w13, route, w13_type, top_k))
-    y = ops.ggml_moe_mma(h, w2, route, w2_type, top_k)
+    # Both GEMMs return fp32 rows per route. silu_and_mul is fused into the down
+    # GEMM's activation quantization; other activations run on the fp32 rows.
+    gate_up = ops.ggml_moe_mma(x, w13, route, w13_type, top_k)
+    if act.fused_silu_and_mul:
+        y = ops.ggml_moe_mma(
+            gate_up, w2, route, w2_type, top_k, input=ops.MOE_MMA_INPUT_SILU_AND_MUL
+        )
+    else:
+        y = ops.ggml_moe_mma(act(gate_up), w2, route, w2_type, top_k)
     return ops.ggml_moe_weighted_sum(y, topk_weights, x.dtype)
 
 
@@ -204,15 +235,14 @@ def _mma(x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act):
         x = x.contiguous()
     topk_ids = topk_ids.to(torch.int32).contiguous()
     topk_weights = topk_weights.to(torch.float32).contiguous()
-    chunk = min(MMA_MAX_CHUNK_TOKENS, ops.ggml_moe_mma_max_tokens())
     num_tokens = x.shape[0]
-    if num_tokens <= chunk:
+    if num_tokens <= MMA_MAX_CHUNK_TOKENS:
         return _mma_chunk(
             x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act
         )
     out = torch.empty_like(x)
-    for start in range(0, num_tokens, chunk):
-        end = min(start + chunk, num_tokens)
+    for start in range(0, num_tokens, MMA_MAX_CHUNK_TOKENS):
+        end = min(start + MMA_MAX_CHUNK_TOKENS, num_tokens)
         out[start:end] = _mma_chunk(
             x[start:end],
             w13,

@@ -124,6 +124,21 @@ Features Index:
       - vllm_gguf_plugin.quantization.moe_kernels.select_moe_kernel
     depends_on: [model_resolution]
     doc: docs/features/gguf_moe_uva_offload.md
+  gguf_moe_mma:
+    description: >
+      Tensor-core MoE prefill: device-resident standard/K-quant experts run
+      through the vendored llama.cpp MMA MMQ kernel in mul_mat_id mode (own
+      routing kernel, tile width sized to routes per expert, silu_and_mul
+      fused into the down GEMM's activation quantization, fused weighted
+      top-k sum); vec / MMA / dequant-grouped thresholds by routes per expert;
+      q8_1 sums taken over quantized values; no zero fills on fully written
+      op outputs.
+    entry_points:
+      - vllm_gguf_plugin.quantization.moe_kernels.select_moe_kernel
+      - vllm_gguf_plugin.quantization.moe_kernels.run_gguf_moe
+      - vllm_gguf_plugin.ops.ggml_moe_mma
+    depends_on: [gguf_moe_uva_offload]
+    doc: docs/features/gguf_moe_mma.md
   glm5next:
     description: >
       Serving unsloth's GLM-5.3-Flash GGUF (ggml glm5-next, mmproj glm5v) on

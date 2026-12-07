@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -55,6 +55,16 @@ class BaseGGUFWeightsAdapter(ABC):
         """
         del files
         return False
+
+    @classmethod
+    def config_defaults(cls, config: PretrainedConfig) -> dict[str, Any]:
+        """HF config fields a GGUF serves differently from its checkpoint.
+
+        The GGUF config parser applies them in every process, before vLLM
+        applies ``--hf-overrides``, so an explicit override still wins.
+        """
+        del config
+        return {}
 
     @abstractmethod
     def build_name_map(

@@ -191,6 +191,16 @@ Features Index:
       - vllm_gguf_plugin.quantization.linear.gguf_shard_weight
     depends_on: []
     doc: docs/features/gguf_merged_shards.md
+  gguf_moe_vec_grouped:
+    description: >
+      For IQ2_S, IQ3_XXS and IQ4_NL experts the MoE vec path groups routes by
+      expert in-kernel and decodes each weight block once for all of them,
+      with cheaper sign and IQ4_NL table handling; 1.4-2x faster per call on
+      Flash-Next's MTP verify batches.
+    entry_points:
+      - vllm_gguf_plugin.ops.ggml_moe_a8_vec
+    depends_on: [gguf_moe_vec_rows]
+    doc: docs/features/gguf_moe_vec_grouped.md
 ```
 
 ## Invariants

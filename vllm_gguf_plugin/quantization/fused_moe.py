@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import functools
 from functools import partial
 
 import torch
@@ -17,6 +18,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from .. import ops
 from .moe_expert_spec import GGUFMoEExpertSpec
 from .moe_kernels import mask_padded_slots as _mask_padded_slots  # noqa: F401
 from .moe_kernels import run_gguf_moe, select_moe_kernel
@@ -27,6 +29,16 @@ from .params import (
     _gguf_moe_weight_loader,
     _gguf_moe_weight_type_loader,
 )
+
+
+@functools.cache
+def _moe_mma_available(w13_type: int, w2_type: int, device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    with torch.cuda.device(device):
+        return ops.ggml_moe_mma_available(w13_type) and ops.ggml_moe_mma_available(
+            w2_type
+        )
 
 
 def _fused_moe_gguf(
@@ -54,6 +66,7 @@ def _fused_moe_gguf(
         w2_type=weight_type2,
         host_resident=w1_host_resident or w2_host_resident,
         max_weight_bytes=max(w1.nbytes, w2.nbytes),
+        mma_available=_moe_mma_available(weight_type, weight_type2, x.device),
     )
     return run_gguf_moe(
         kernel,

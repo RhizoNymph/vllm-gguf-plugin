@@ -118,7 +118,16 @@ struct single_slot_pool : ggml_cuda_pool {
     size_t capacity = 0;
     int device = 0;
 
-    explicit single_slot_pool(int device) : device(device) {}
+    // Sized up front for the largest stream-k fixup (one mmq_x * mmq_y fp32
+    // tile per SM, both at most 128) so that alloc() never reallocates. A
+    // reallocation would cudaFree, which is illegal while a CUDA graph is being
+    // captured, and MoE/GEMM calls can be captured at shapes never seen before.
+    explicit single_slot_pool(int device) : device(device) {
+        constexpr size_t kMaxTile = 128 * 128;
+        size_t actual = 0;
+        alloc((size_t) ggml_cuda_info().devices[device].nsm * kMaxTile * sizeof(float),
+              &actual);
+    }
 
     ~single_slot_pool() override {
         if (ptr != nullptr) {

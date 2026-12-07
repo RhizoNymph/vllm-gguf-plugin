@@ -101,13 +101,16 @@ Features Index:
       GGUF metadata, hyper-connection / QSA indexer / PLE mapping, newer
       converters' fused [a | b] tensors split back into HF tensors, in-file MTP
       blocks skipped by the target and loaded as the Qwen4ExpMTP speculative
-      draft (Qwen4ExpMtpGGUFAdapter), the Qwen4 MoE architecture kept (it selects vLLM's
+      draft (Qwen4ExpMtpGGUFAdapter), standalone "shared" MTP head GGUFs that
+      borrow the target's embedding (the loader appends the target's shards),
+      the Qwen4 MoE architecture kept (it selects vLLM's
       native qwen4 tokenizer mode), the PLE n-gram table kept packed in its
       GGUF type, the mmproj vision tower, and ggml Q2_0 served as exact Q4_0.
     entry_points:
       - vllm_gguf_plugin.weights_adapter.qwen4_exp.Qwen4ExpGGUFAdapter
       - vllm_gguf_plugin.weights_adapter.qwen4_exp.Qwen4ExpMtpGGUFAdapter
       - vllm_gguf_plugin.plugin._patch_engine_args (MTP draft config source)
+      - vllm_gguf_plugin.loader.GGUFModelLoader._prepare_adapter (shared head + target shards)
       - vllm_gguf_plugin.quantization.ple_embedding.install_qwen4exp_ple_support
       - vllm_gguf_plugin.gguf_compat.ensure_new_ggml_types
     depends_on: [model_resolution, hybrid_models]

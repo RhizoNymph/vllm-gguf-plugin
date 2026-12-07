@@ -23,6 +23,7 @@ path moves all ``num_experts`` (at copy-engine bandwidth).
 
 from __future__ import annotations
 
+import os
 from enum import StrEnum
 
 import torch
@@ -66,6 +67,25 @@ MMA_MIN_ROUTES_PER_EXPERT = 0.75
 #: Qwen3.8-Flash-Next layer 5 (IQ2_S gate/up, IQ4_NL down, 512 experts,
 #: top-10): vec 2.97 / mma 3.14 ms at 64 tokens, 4.56 / 3.79 at 96.
 MMA_MIN_ROUTES_PER_EXPERT_IQ = 1.4
+#: With the grouped vec kernel serving both expert types (IQ2_S, IQ3_XXS,
+#: IQ4_NL; csrc/gguf/moe_vec.cuh ``moe_vec_grouped``: each weight block is
+#: decoded once for all routes to its expert), vec stays ahead of the
+#: tensor-core path to about 3 routes per expert. Same layers, ms per layer
+#: call: layer 5 (IQ2_S/IQ4_NL) vec 2.09 / mma 3.32 at 96 tokens, 2.76 / 3.72
+#: at 128, 4.17 / 4.20 at 192; layer 20 (IQ3_XXS/IQ4_NL) 2.89 / 3.53 at 128,
+#: 4.32 / 4.02 at 192.
+MMA_MIN_ROUTES_PER_EXPERT_IQ_GROUPED = 3.0
+#: Expert types the grouped vec kernel serves; VLLM_GGUF_MOE_VEC_GROUPED=0
+#: turns it off (read once by the extension, so read here once too).
+GROUPED_VEC_TYPES = frozenset({18, 20, 22})  # IQ3_XXS, IQ4_NL, IQ2_S
+GROUPED_VEC_ENABLED = os.environ.get("VLLM_GGUF_MOE_VEC_GROUPED", "1") != "0"
+
+
+def grouped_vec_available(w13_type: int, w2_type: int) -> bool:
+    """Whether the grouped vec kernel serves both expert types."""
+    return GROUPED_VEC_ENABLED and {int(w13_type), int(w2_type)} <= GROUPED_VEC_TYPES
+
+
 #: ...up to this many, where dequantizing every expert once pays off: same
 #: layers, 4096 tokens (128 routes/expert) mma 5.6-5.9 / grouped 6.0-6.1,
 #: 5120 (160) mma 6.8-7.3 / grouped 7.0, 6144 (192) mma 7.6-8.1 / grouped
@@ -94,11 +114,13 @@ def select_moe_kernel(
     host_resident: bool,
     max_weight_bytes: int = 0,
     mma_available: bool = False,
+    grouped_vec: bool = False,
 ) -> GGUFMoEKernel:
     """Pick the kernel path; ``max_weight_bytes`` is the larger of the two
     stacked expert tensors' sizes, ``mma_available`` whether the tensor-core
     MoE kernels serve both expert types on this device
-    (``ops.ggml_moe_mma_available``)."""
+    (``ops.ggml_moe_mma_available``), ``grouped_vec`` whether the grouped vec
+    kernel serves both (``grouped_vec_available``)."""
     types = {int(w13_type), int(w2_type)}
     if not types <= {int(t) for t in MMVQ_QUANT_TYPES}:
         return GGUFMoEKernel.NAIVE
@@ -110,11 +132,12 @@ def select_moe_kernel(
     if mma_available:
         if routes_per_expert >= MMA_GROUPED_ROUTES_PER_EXPERT:
             return GGUFMoEKernel.DEQUANT_GROUPED
-        mma_min = (
-            MMA_MIN_ROUTES_PER_EXPERT_IQ
-            if types & {int(t) for t in IMATRIX_QUANT_TYPES}
-            else MMA_MIN_ROUTES_PER_EXPERT
-        )
+        if grouped_vec:
+            mma_min = MMA_MIN_ROUTES_PER_EXPERT_IQ_GROUPED
+        elif types & {int(t) for t in IMATRIX_QUANT_TYPES}:
+            mma_min = MMA_MIN_ROUTES_PER_EXPERT_IQ
+        else:
+            mma_min = MMA_MIN_ROUTES_PER_EXPERT
         if routes_per_expert >= mma_min:
             return GGUFMoEKernel.MMA
         return GGUFMoEKernel.VEC

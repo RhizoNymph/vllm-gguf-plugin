@@ -13,6 +13,7 @@ from .diffusion import (
 from .gemma3 import Gemma3GGUFAdapter
 from .gemma4 import Gemma4GGUFAdapter
 from .glm5next import Glm5NextGGUFAdapter
+from .inkling2 import Inkling2GGUFAdapter
 from .olmoe import OLMoEGGUFAdapter
 from .qwen3_5 import Qwen35GGUFAdapter, Qwen35MtpGGUFAdapter
 from .qwen4_exp import Qwen4ExpGGUFAdapter, Qwen4ExpMtpGGUFAdapter
@@ -22,6 +23,7 @@ _ADAPTER_REGISTRY: list[type[BaseGGUFWeightsAdapter]] = [
     Gemma3GGUFAdapter,
     Gemma4GGUFAdapter,
     Glm5NextGGUFAdapter,
+    Inkling2GGUFAdapter,
     OLMoEGGUFAdapter,
     Qwen35GGUFAdapter,
     Qwen35MtpGGUFAdapter,
@@ -54,6 +56,7 @@ __all__ = [
     "Gemma3GGUFAdapter",
     "Gemma4GGUFAdapter",
     "Glm5NextGGUFAdapter",
+    "Inkling2GGUFAdapter",
     "OLMoEGGUFAdapter",
     "QwenImageDiffusionGGUFAdapter",
     "Qwen35GGUFAdapter",

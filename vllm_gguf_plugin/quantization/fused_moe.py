@@ -3,6 +3,7 @@
 
 import functools
 from functools import partial
+from typing import Optional
 
 import torch
 from vllm.model_executor.layers.fused_moe import (
@@ -63,6 +64,8 @@ def _fused_moe_gguf(
     situ_linear_beta: float | None = None,
     w1_host_resident: bool = False,
     w2_host_resident: bool = False,
+    w13_scale: Optional[torch.Tensor] = None,  # noqa: UP045 (op schema)
+    w2_scale: Optional[torch.Tensor] = None,  # noqa: UP045
 ) -> torch.Tensor:
     kernel = select_moe_kernel(
         num_tokens=x.shape[0],
@@ -94,7 +97,23 @@ def _fused_moe_gguf(
         situ_linear_beta=situ_linear_beta,
         w13_host_resident=w1_host_resident,
         w2_host_resident=w2_host_resident,
+        w13_scale=w13_scale,
+        w2_scale=w2_scale,
     )
+
+
+def _gguf_moe_expert_scale_loader(
+    param: torch.nn.Parameter,
+    loaded_weight: torch.Tensor,
+    weight_name: str,
+    shard_id: str,
+    expert_id: int,
+    return_success: bool = False,
+) -> bool | None:
+    """Load one expert's output scale (``…experts.<e>.<proj>.expert_scale``)."""
+    del weight_name, shard_id
+    param.data[expert_id] = loaded_weight.reshape(()).to(param.dtype)
+    return True if return_success else None
 
 
 def _fused_moe_gguf_fake(
@@ -113,6 +132,8 @@ def _fused_moe_gguf_fake(
     situ_linear_beta: float | None = None,
     w1_host_resident: bool = False,
     w2_host_resident: bool = False,
+    w13_scale: Optional[torch.Tensor] = None,  # noqa: UP045 (op schema)
+    w2_scale: Optional[torch.Tensor] = None,  # noqa: UP045
 ) -> torch.Tensor:
     return torch.empty_like(x)
 
@@ -157,6 +178,15 @@ class GGUFMoEMethod(FusedMoEMethodBase):
     ):
         del params_dtype
         base_weight_loader = extra_weight_attrs.pop("weight_loader")
+        if getattr(self.quant_config, "moe_expert_scales", False):
+            # ggml's per-expert ``.scale`` beside NVFP4 experts (Inkling 2):
+            # each expert's GEMM output is multiplied by it.
+            for name in ("w13_expert_scale", "w2_expert_scale"):
+                scale = torch.nn.Parameter(
+                    torch.ones(num_experts, dtype=torch.float32), requires_grad=False
+                )
+                set_weight_attrs(scale, {"weight_loader": _gguf_moe_expert_scale_loader})
+                layer.register_parameter(name, scale)
         if self.expert_spec is not None:
             self._create_sized_weights(
                 layer,
@@ -351,4 +381,6 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             situ_linear_beta=moe.activation_situ_linear_beta,
             w1_host_resident=_is_host_resident(layer.w13_weight),
             w2_host_resident=_is_host_resident(layer.w2_weight),
+            w13_scale=getattr(layer, "w13_expert_scale", None),
+            w2_scale=getattr(layer, "w2_expert_scale", None),
         )

@@ -197,6 +197,21 @@ def make_activation(
     return act
 
 
+def _scaled_rows(act, row_scale: torch.Tensor):
+    """*act* applied after scaling each gate/up row by ``row_scale``.
+
+    Every kernel path hands the activation one row per route in
+    (token, slot) order (``[tokens * top_k, W]``), which is the order of
+    ``topk_ids.reshape(-1)``.
+    """
+
+    def scaled(inp: torch.Tensor) -> torch.Tensor:
+        return act(inp.mul_(row_scale.to(inp.dtype)[:, None]))
+
+    scaled.fused_silu_and_mul = False
+    return scaled
+
+
 def _reduce_slots(
     out: torch.Tensor, topk_weights: torch.Tensor, num_tokens: int, top_k: int
 ) -> torch.Tensor:
@@ -386,12 +401,24 @@ def run_gguf_moe(
     w13_host_resident: bool = False,
     w2_host_resident: bool = False,
     chunk_experts: int | None = None,
+    w13_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run one GGUF MoE forward with the given kernel path."""
+    """Run one GGUF MoE forward with the given kernel path.
+
+    ``w13_scale`` / ``w2_scale`` (``[E]`` fp32, optional) multiply each
+    expert's GEMM output, as ggml applies an NVFP4 tensor's ``.scale``: the
+    gate/up rows before the activation, the down rows (through the routing
+    weight) before the top-k sum.
+    """
     act = make_activation(
         activation, clamp_limit, swiglu_alpha, swiglu_beta, situ_beta, situ_linear_beta
     )
     topk_weights, topk_ids = mask_padded_slots(topk_weights, topk_ids)
+    if w2_scale is not None:
+        topk_weights = topk_weights * w2_scale[topk_ids.long()].to(topk_weights.dtype)
+    if w13_scale is not None:
+        act = _scaled_rows(act, w13_scale[topk_ids.reshape(-1).long()])
     args = (x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act)
     match kernel:
         case GGUFMoEKernel.VEC:

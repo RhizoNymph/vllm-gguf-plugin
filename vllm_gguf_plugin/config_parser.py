@@ -50,6 +50,8 @@ _CONFIG_REPOS = {
     "glm5-next": "zai-org/GLM-5.3-Flash",
     # unsloth's GLM-5.3-Flash shard 1 before its 2026-10-05 key rename
     "glm5next": "zai-org/GLM-5.3-Flash",
+    "inkling2": "thinkingmachines/Inkling-2-Mini",
+    "inkling2_loop": "thinkingmachines/Inkling-2-Mini",
 }
 
 

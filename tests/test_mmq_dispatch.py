@@ -178,7 +178,9 @@ def _packed(rows: int, cols: int, quant_type: GGMLQuantizationType) -> torch.Ten
         # Small Q6_K (shared-expert gate): MMA's fixed cost wins from 6 rows.
         (GGMLQuantizationType.Q6_K, 640, 2560, 6, 5),
         (GGMLQuantizationType.Q8_0, 10240, 2560, 2, 3),
-        (GGMLQuantizationType.Q8_0, 2560, 640, 6, 7),
+        (GGMLQuantizationType.Q8_0, 2560, 1024, 6, 7),
+        # 640 values per row is not whole 256-value MMA steps: MMA is not used.
+        (GGMLQuantizationType.Q8_0, 2560, 640, 6, 6),
         # Types without measurements keep the mmvq thresholds.
         (GGMLQuantizationType.Q4_K, 10240, 2560, 2, 2),
         (GGMLQuantizationType.IQ4_XS, 10240, 2560, 8, 8),

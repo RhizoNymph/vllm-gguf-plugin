@@ -288,7 +288,12 @@ Tensor ggml_mul_mat_a8(Tensor W,  // quant weight
   Tensor Y = torch::stable::new_empty(W, {batch, row}, X.scalar_type());
   cudaStream_t stream = get_current_cuda_stream(device_idx);
 
-  if (mma_mmq_enabled() &&
+  // The MMA kernels walk K in steps of MMQ_ITER_K (256) values, so a row that
+  // is not a whole number of steps reads into the next row and, for the last
+  // row, past the tensor: llama.cpp pads its allocations for that, ours are
+  // not (e.g. a 640-wide shared-expert down projection), so those stay on the
+  // DP4A kernels.
+  if (mma_mmq_enabled() && col % 256 == 0 &&
       gguf_mma::supported(static_cast<int>(type), device_idx)) {
     // The vendored kernels are fp32 in / fp32 out, so activations and results
     // stage through float buffers. That is the current cost of this path;

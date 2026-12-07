@@ -7,11 +7,11 @@
 // tokens wide. This routes prefill-shaped GEMMs at that kernel instead.
 //
 // Handles the 2-D case (ggml_mul_mat_a8) and, through llama.cpp's mul_mat_id
-// machinery (llamacpp/mmid.cu + the ids_dst/expert_bounds arguments of
-// mul_mat_q), stacked-expert MoE GEMMs (ggml_moe_mma).
+// machinery (the ids_dst/expert_bounds arguments of mul_mat_q, fed by our own
+// routing kernel in the layout of llamacpp/mmid.cu), stacked-expert MoE GEMMs
+// (ggml_moe_mma).
 
 #include "llamacpp/common.cuh"
-#include "llamacpp/mmid.cuh"
 #include "llamacpp/mmq.cuh"
 #include "llamacpp/quantize.cuh"
 
@@ -21,7 +21,11 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <cub/block/block_reduce.cuh>
+#include <cub/block/block_scan.cuh>
+
 #include <algorithm>
+#include <climits>
 #include <cmath>
 
 namespace gguf_mma {
@@ -52,8 +56,8 @@ __global__ void weighted_sum_f32(const float * __restrict__ y,
                                  const float * __restrict__ w,
                                  dst_t * __restrict__ out, const int top_k,
                                  const int64_t H) {
-    const int64_t t = blockIdx.y;
-    const int64_t h = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    const int64_t t = blockIdx.x;
+    const int64_t h = ((int64_t) blockIdx.y * blockDim.x + threadIdx.x) * 4;
     if (h >= H) {
         return;
     }
@@ -71,6 +75,74 @@ __global__ void weighted_sum_f32(const float * __restrict__ y,
     o[1] = (dst_t) acc.y;
     o[2] = (dst_t) acc.z;
     o[3] = (dst_t) acc.w;
+}
+
+// Routing: one block per expert lists, in route order, the routes (token *
+// top_k + slot) whose id is that expert, at its slice of ids_dst, and writes
+// the slice's start to expert_bounds. Same output as llama.cpp's mm_ids_helper
+// (mmid.cu), which runs one warp per expert and keeps a per-token shared-memory
+// list: at 8192 tokens that took 0.37 ms on a 3090, this takes ~0.05 ms and has
+// no token limit. Deterministic: the order within a slice is route order.
+constexpr int kRouteBlock = 256;
+constexpr int kRoutePerThread = 8;
+
+__global__ void __launch_bounds__(kRouteBlock)
+route_by_expert(const int32_t * __restrict__ ids, int32_t * __restrict__ ids_dst,
+                int32_t * __restrict__ expert_bounds, const int routes) {
+    using Reduce = cub::BlockReduce<int, kRouteBlock>;
+    using Scan = cub::BlockScan<int, kRouteBlock>;
+    __shared__ union {
+        typename Reduce::TempStorage reduce;
+        typename Scan::TempStorage scan;
+    } tmp;
+    __shared__ int slice_start;
+
+    const int expert = blockIdx.x;
+
+    // Pass 1: routes of lower experts precede this expert's slice.
+    int below = 0;
+    for (int r = threadIdx.x; r < routes; r += kRouteBlock) {
+        below += ids[r] < expert;
+    }
+    below = Reduce(tmp.reduce).Sum(below);
+    if (threadIdx.x == 0) {
+        slice_start = below;
+    }
+    __syncthreads();
+    const int start = slice_start;
+
+    // Pass 2: each thread owns kRoutePerThread consecutive routes of a tile;
+    // an exclusive scan of the match counts gives every match its position.
+    int written = 0;
+    for (int base = 0; base < routes; base += kRouteBlock * kRoutePerThread) {
+        const int r0 = base + threadIdx.x * kRoutePerThread;
+        bool match[kRoutePerThread];
+        int count = 0;
+#pragma unroll
+        for (int i = 0; i < kRoutePerThread; ++i) {
+            match[i] = r0 + i < routes && ids[r0 + i] == expert;
+            count += match[i];
+        }
+        int offset = 0;
+        int tile_total = 0;
+        Scan(tmp.scan).ExclusiveSum(count, offset, tile_total);
+        int pos = start + written + offset;
+#pragma unroll
+        for (int i = 0; i < kRoutePerThread; ++i) {
+            if (match[i]) {
+                ids_dst[pos++] = r0 + i;
+            }
+        }
+        written += tile_total;
+        __syncthreads();  // tmp.scan is reused by the next tile
+    }
+
+    if (threadIdx.x == 0) {
+        expert_bounds[expert] = start;
+        if (expert == (int) gridDim.x - 1) {
+            expert_bounds[gridDim.x] = start + written;
+        }
+    }
 }
 
 // launch_mul_mat_q takes ggml_backend_cuda_context& and, with stream-k on,
@@ -201,40 +273,34 @@ int moe_default_mmq_x(int64_t routes, int64_t n_experts) {
     return (int) std::min(std::max(target, 8.0), 128.0);
 }
 
-int64_t moe_route_max_tokens(int device) {
-    // mm_ids_helper stores one uint32 per token in dynamic shared memory and
-    // asserts it fits; its 22-bit token field is a looser bound.
-    const int64_t by_smem = (int64_t) ggml_cuda_info().devices[device].smpbo / sizeof(uint32_t);
-    return std::min<int64_t>(by_smem, (int64_t) 1 << 22);
-}
-
 void moe_route(const int32_t * topk_ids, int32_t * ids_dst, int32_t * expert_bounds,
-               int32_t * ids_src1_scratch, int n_experts, int n_tokens, int top_k,
-               cudaStream_t stream) {
-    // nchannels_y = sis1 = top_k makes the helper's ids_src1 equal to ids_dst
-    // (route = token * top_k + slot), so one index array serves both GEMMs: the
-    // gate/up gather divides it by top_k, the down gather uses it as is. The
-    // helper still writes ids_src1, hence the scratch.
-    ggml_cuda_launch_mm_ids_helper(topk_ids, ids_src1_scratch, ids_dst, expert_bounds,
-                                   n_experts, n_tokens, top_k, /*nchannels_y=*/top_k,
-                                   /*si1=*/top_k, /*sis1=*/top_k, stream);
+               int n_experts, int64_t routes, cudaStream_t stream) {
+    GGML_ASSERT(routes < INT_MAX);
+    if (n_experts == 0) {
+        return;
+    }
+    route_by_expert<<<n_experts, kRouteBlock, 0, stream>>>(topk_ids, ids_dst, expert_bounds,
+                                                           (int) routes);
     CUDA_CHECK(cudaGetLastError());
 }
 
-void launch_moe(const void * w, int ggml_type_id, const void * x, DType dtype,
-                int64_t x_row_stride, int x_div, const int32_t * ids_dst,
-                const int32_t * expert_bounds, float * y_f32, void * q8,
-                int64_t n_experts, int64_t routes, int64_t tokens, int64_t N,
-                int64_t K, int mmq_x, cudaStream_t stream) {
-    const ggml_type type = (ggml_type) ggml_type_id;
+namespace {
+
+// The vendored kernel computes dst and activation offsets in 32-bit ints.
+void check_int32_extent(int64_t routes, int64_t N, int64_t K) {
+    const int64_t k_padded = GGML_PAD(K, MATRIX_ROW_PADDING);
+    GGML_ASSERT(routes * N < INT_MAX && "MoE MMA: routes * rows exceeds int32");
+    GGML_ASSERT(routes * k_padded / QK8_1 * (int64_t) sizeof(block_q8_1) / (int64_t) sizeof(int) < INT_MAX &&
+                "MoE MMA: quantized activations exceed int32 indexing");
+}
+
+void launch_moe_q8(const void * w, ggml_type type, const void * q8, const int32_t * ids_dst,
+                   const int32_t * expert_bounds, float * y_f32, int64_t n_experts,
+                   int64_t routes, int64_t tokens, int64_t N, int64_t K, int mmq_x,
+                   cudaStream_t stream) {
     if (mmq_x <= 0) {
         mmq_x = moe_default_mmq_x(routes, n_experts);
     }
-
-    // Compact, expert-sorted q8_1 activations: column j is route ids_dst[j].
-    quantize_activations_gather(x, dtype, x_row_stride, ids_dst, x_div, q8,
-                                ggml_type_id, routes, K, stream);
-
     const int64_t stride_row_x = K / ggml_blck_size(type);
     const int64_t stride_channel_x = N * stride_row_x;
 
@@ -260,12 +326,39 @@ void launch_moe(const void * w, int ggml_type_id, const void * x, DType dtype,
     CUDA_CHECK(cudaGetLastError());
 }
 
+}  // namespace
+
+void launch_moe(const void * w, int ggml_type_id, const void * x, DType dtype,
+                int64_t x_row_stride, int x_div, const int32_t * ids_dst,
+                const int32_t * expert_bounds, float * y_f32, void * q8,
+                int64_t n_experts, int64_t routes, int64_t tokens, int64_t N,
+                int64_t K, int mmq_x, cudaStream_t stream) {
+    check_int32_extent(routes, N, K);
+    // Compact, expert-sorted q8_1 activations: column j is route ids_dst[j].
+    quantize_activations_gather(x, dtype, x_row_stride, ids_dst, x_div, q8,
+                                ggml_type_id, routes, K, stream);
+    launch_moe_q8(w, (ggml_type) ggml_type_id, q8, ids_dst, expert_bounds, y_f32,
+                  n_experts, routes, tokens, N, K, mmq_x, stream);
+}
+
+void launch_moe_silu_and_mul(const void * w, int ggml_type_id, const float * gate_up,
+                             int64_t gate_up_row_stride, const int32_t * ids_dst,
+                             const int32_t * expert_bounds, float * y_f32, void * q8,
+                             int64_t n_experts, int64_t routes, int64_t tokens,
+                             int64_t N, int64_t K, int mmq_x, cudaStream_t stream) {
+    check_int32_extent(routes, N, K);
+    quantize_silu_and_mul_gather(gate_up, gate_up_row_stride, ids_dst, q8, ggml_type_id,
+                                 routes, K, stream);
+    launch_moe_q8(w, (ggml_type) ggml_type_id, q8, ids_dst, expert_bounds, y_f32,
+                  n_experts, routes, tokens, N, K, mmq_x, stream);
+}
+
 void moe_weighted_sum(const float * y, const float * weights, void * out,
                       DType dst_dtype, int64_t tokens, int64_t top_k, int64_t H,
                       cudaStream_t stream) {
     GGML_ASSERT(H % 4 == 0);
     constexpr int block = 128;
-    const dim3 grid((unsigned) ((H / 4 + block - 1) / block), (unsigned) tokens, 1);
+    const dim3 grid((unsigned) tokens, (unsigned) ((H / 4 + block - 1) / block), 1);
     switch (dst_dtype) {
         case DType::F32:
             weighted_sum_f32<<<grid, block, 0, stream>>>(y, weights, (float *) out,

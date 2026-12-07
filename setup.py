@@ -70,7 +70,6 @@ if _should_build_extension():
                     "vllm_gguf_plugin/csrc/gguf/mmq_mma_quantize.cu",
                     "vllm_gguf_plugin/csrc/gguf/mmq_mma_shim.cu",
                     "vllm_gguf_plugin/csrc/gguf/llamacpp/quantize.cu",
-                    "vllm_gguf_plugin/csrc/gguf/llamacpp/mmid.cu",
                 ]
                 + sorted(
                     str(p)

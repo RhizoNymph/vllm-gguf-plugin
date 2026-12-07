@@ -655,62 +655,64 @@ bool ggml_moe_mma_supported(int64_t type) {
   return gguf_mma::supported(static_cast<int>(type), device);
 }
 
-int64_t ggml_moe_mma_max_tokens() {
-  int device = 0;
-  STD_TORCH_CHECK(cudaGetDevice(&device) == cudaSuccess, "no CUDA device");
-  return gguf_mma::moe_route_max_tokens(device);
-}
-
-// topk_ids [tokens, top_k] int32 -> int32 [tokens * top_k + num_experts + 1]:
-// ids_dst (routes grouped by expert) followed by expert_bounds.
+// topk_ids [tokens, top_k] int32 in [0, num_experts) -> int32
+// [tokens * top_k + num_experts + 1]: ids_dst (routes grouped by expert)
+// followed by expert_bounds.
 Tensor ggml_moe_mma_route(Tensor topk_ids, int64_t num_experts) {
   STD_TORCH_CHECK(topk_ids.dim() == 2, "topk_ids must be [tokens, top_k]");
   STD_TORCH_CHECK(topk_ids.scalar_type() == ScalarType::Int,
                   "topk_ids must be int32");
   STD_TORCH_CHECK(topk_ids.is_contiguous(), "topk_ids must be contiguous");
-  const int64_t tokens = topk_ids.sizes()[0];
-  const int64_t top_k = topk_ids.sizes()[1];
+  const int64_t routes = topk_ids.numel();
   const int32_t device_idx = topk_ids.get_device_index();
   const DeviceGuard device_guard(device_idx);
-  STD_TORCH_CHECK(tokens <= gguf_mma::moe_route_max_tokens(device_idx),
-                  "ggml_moe_mma_route: too many tokens for one call");
-  const int64_t routes = tokens * top_k;
-  // Every element is written: ids_dst covers each route exactly once (ids are
-  // clamped into [0, num_experts) by the caller) and every expert writes its
-  // lower bound, the last one also the upper bound.
+  // Every element is written: each route lands in exactly one expert's slice
+  // and every expert writes its lower bound, the last one also the upper.
   Tensor route = torch::stable::new_empty(
       topk_ids, {routes + num_experts + 1}, ScalarType::Int);
-  Tensor scratch =
-      torch::stable::new_empty(topk_ids, {std::max<int64_t>(routes, 1)}, ScalarType::Int);
-  cudaStream_t stream = get_current_cuda_stream(device_idx);
   int32_t* base = (int32_t*)route.data_ptr();
   gguf_mma::moe_route((const int32_t*)topk_ids.data_ptr(), base, base + routes,
-                      (int32_t*)scratch.data_ptr(), static_cast<int>(num_experts),
-                      static_cast<int>(tokens), static_cast<int>(top_k), stream);
+                      static_cast<int>(num_experts), routes,
+                      get_current_cuda_stream(device_idx));
   return route;
 }
 
-// Y[routes, N] fp32 = X[route / x_div] @ dequant(W[expert(route)])^T, with
-// x_div = top_k when X has one row per token, 1 when it has one per route.
+// Activation applied to X before the GEMM, fused into its quantization.
+enum class MoEMMAInput : int64_t {
+  kPlain = 0,       // X is the activation (bf16/fp16/fp32)
+  kSiluAndMul = 1,  // X is fp32 gate||up [routes, 2K]: silu(gate) * up
+};
+
+// Y[routes, N] fp32 = act(X)[route / x_div] @ dequant(W[expert(route)])^T,
+// with x_div = top_k when X has one row per token, 1 when it has one per route.
 Tensor ggml_moe_mma(Tensor X, Tensor W, Tensor route, int64_t type,
-                    int64_t top_k, int64_t mmq_x) {
+                    int64_t top_k, int64_t mmq_x, int64_t input) {
   STD_TORCH_CHECK(X.dim() == 2 && W.dim() == 3, "ggml_moe_mma: bad ranks");
   STD_TORCH_CHECK(W.is_contiguous(), "expert weights must be contiguous");
   STD_TORCH_CHECK(X.stride(1) == 1, "activations must be row-contiguous");
+  STD_TORCH_CHECK(route.scalar_type() == ScalarType::Int, "route must be int32");
+  const auto kind = static_cast<MoEMMAInput>(input);
+  STD_TORCH_CHECK(kind == MoEMMAInput::kPlain || kind == MoEMMAInput::kSiluAndMul,
+                  "ggml_moe_mma: unknown input kind");
   const int64_t n_experts = W.sizes()[0];
   const int64_t N = W.sizes()[1];
-  const int64_t K = X.sizes()[1];
+  const int64_t K =
+      kind == MoEMMAInput::kSiluAndMul ? X.sizes()[1] / 2 : X.sizes()[1];
   const int64_t routes = route.numel() - n_experts - 1;
-  STD_TORCH_CHECK(routes >= 0 && routes % top_k == 0,
+  STD_TORCH_CHECK(top_k > 0 && routes >= 0 && routes % top_k == 0,
                   "route does not match the expert count");
   const int64_t tokens = routes / top_k;
   int x_div;
   if (X.sizes()[0] == routes) {
     x_div = 1;
   } else {
-    STD_TORCH_CHECK(X.sizes()[0] == tokens,
+    STD_TORCH_CHECK(kind == MoEMMAInput::kPlain && X.sizes()[0] == tokens,
                     "X must have one row per token or one per route");
     x_div = static_cast<int>(top_k);
+  }
+  if (kind == MoEMMAInput::kSiluAndMul) {
+    STD_TORCH_CHECK(X.scalar_type() == ScalarType::Float && X.sizes()[1] % 2 == 0,
+                    "silu_and_mul input must be fp32 gate||up");
   }
   const int32_t device_idx = X.get_device_index();
   const DeviceGuard device_guard(device_idx);
@@ -726,11 +728,19 @@ Tensor ggml_moe_mma(Tensor X, Tensor W, Tensor route, int64_t type,
       gguf_mma::quantized_activation_bytes(routes, K, device_idx));
   Tensor q8 = torch::stable::new_empty(W, {q8_bytes}, ScalarType::Byte);
   const int32_t* ids_dst = (const int32_t*)route.data_ptr();
-  gguf_mma::launch_moe(W.data_ptr(), static_cast<int>(type), X.data_ptr(),
-                       mma_dtype(X.scalar_type()), X.stride(0), x_div, ids_dst,
-                       ids_dst + routes, (float*)Y.data_ptr(), q8.data_ptr(),
-                       n_experts, routes, tokens, N, K,
-                       static_cast<int>(mmq_x), stream);
+  if (kind == MoEMMAInput::kSiluAndMul) {
+    gguf_mma::launch_moe_silu_and_mul(
+        W.data_ptr(), static_cast<int>(type), (const float*)X.data_ptr(),
+        X.stride(0), ids_dst, ids_dst + routes, (float*)Y.data_ptr(),
+        q8.data_ptr(), n_experts, routes, tokens, N, K,
+        static_cast<int>(mmq_x), stream);
+  } else {
+    gguf_mma::launch_moe(W.data_ptr(), static_cast<int>(type), X.data_ptr(),
+                         mma_dtype(X.scalar_type()), X.stride(0), x_div,
+                         ids_dst, ids_dst + routes, (float*)Y.data_ptr(),
+                         q8.data_ptr(), n_experts, routes, tokens, N, K,
+                         static_cast<int>(mmq_x), stream);
+  }
   return Y;
 }
 

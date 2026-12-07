@@ -199,6 +199,7 @@ if (
         quant_type: int,
         top_k: int,
         mmq_x: int = 0,
+        input: int = 0,
     ) -> torch.Tensor:
         routes = route.numel() - W.shape[0] - 1
         return torch.empty((routes, W.shape[1]), dtype=torch.float32, device=W.device)
@@ -313,6 +314,11 @@ def ggml_moe_a8_vec(
     )
 
 
+#: ggml_moe_mma ``input`` kinds (MoEMMAInput in gguf_kernel.cu).
+MOE_MMA_INPUT_PLAIN = 0
+MOE_MMA_INPUT_SILU_AND_MUL = 1
+
+
 def ggml_moe_mma_available(quant_type: int) -> bool:
     """Whether the tensor-core (llama.cpp MMA MMQ) MoE kernels serve this type
     on the current device."""
@@ -321,14 +327,10 @@ def ggml_moe_mma_available(quant_type: int) -> bool:
     )
 
 
-def ggml_moe_mma_max_tokens() -> int:
-    """Most tokens one ggml_moe_mma_route call accepts on the current device."""
-    return int(torch.ops._C_gguf.ggml_moe_mma_max_tokens())
-
-
 def ggml_moe_mma_route(topk_ids: torch.Tensor, num_experts: int) -> torch.Tensor:
     """int32 [tokens * top_k] routes grouped by expert, then [num_experts + 1]
-    expert bounds (llama.cpp ``mm_ids_helper`` layout)."""
+    expert bounds (llama.cpp ``mm_ids_helper`` layout). ``topk_ids`` must be
+    contiguous int32 in ``[0, num_experts)``."""
     return torch.ops._C_gguf.ggml_moe_mma_route(topk_ids, num_experts)
 
 
@@ -339,11 +341,18 @@ def ggml_moe_mma(
     quant_type: int,
     top_k: int,
     mmq_x: int = 0,
+    input: int = MOE_MMA_INPUT_PLAIN,
 ) -> torch.Tensor:
     """fp32 ``[tokens * top_k, W.shape[1]]``: each route's activation row (X has
-    one row per token or one per route) times its expert's weights. ``mmq_x``
-    overrides the kernel's tile width (routes per tile); 0 lets it choose."""
-    return torch.ops._C_gguf.ggml_moe_mma(X, W, route, quant_type, top_k, mmq_x)
+    one row per token or one per route) times its expert's weights.
+
+    ``input`` = ``MOE_MMA_INPUT_SILU_AND_MUL`` takes X as fp32 gate||up rows
+    (one per route) and applies silu(gate) * up while quantizing them.
+    ``mmq_x`` overrides the kernel's tile width (routes per tile); 0 lets it
+    choose."""
+    return torch.ops._C_gguf.ggml_moe_mma(
+        X, W, route, quant_type, top_k, mmq_x, input
+    )
 
 
 def ggml_moe_weighted_sum(

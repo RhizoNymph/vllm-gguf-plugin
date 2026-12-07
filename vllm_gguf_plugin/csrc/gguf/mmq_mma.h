@@ -61,15 +61,16 @@ void from_f32(const float * src, void * dst, DType dst_dtype, int64_t n,
 // llama.cpp's mm_ids_helper layout: ids_dst[routes] lists routes grouped by
 // expert, and expert_bounds[E + 1] delimits each expert's slice of it. Every
 // route lands in exactly one expert's slice, so every output row is written.
+// Ids must lie in [0, n_experts).
 
-// Largest `tokens` moe_route accepts on this device (mm_ids_helper keeps one
-// 4-byte entry per token in shared memory).
-int64_t moe_route_max_tokens(int device);
-
-// `ids_src1_scratch` is tokens * top_k int32 the helper writes and we discard.
 void moe_route(const int32_t * topk_ids, int32_t * ids_dst, int32_t * expert_bounds,
-               int32_t * ids_src1_scratch, int n_experts, int n_tokens, int top_k,
-               cudaStream_t stream);
+               int n_experts, int64_t routes, cudaStream_t stream);
+
+// As quantize_activations_gather (x_div 1), but the activation is
+// silu(gate) * up of an fp32 gate||up row of width 2 * K.
+void quantize_silu_and_mul_gather(const float * gate_up, int64_t row_stride,
+                                  const int32_t * ids, void * q8, int ggml_type_id,
+                                  int64_t M, int64_t K, cudaStream_t stream);
 
 // Y[routes, N] (fp32, row = route) = X[src(route)] * dequant(W[expert(route)])^T
 // with W the stacked experts [n_experts, N, K] (ggml blocks, contiguous). The
@@ -82,6 +83,14 @@ void launch_moe(const void * w, int ggml_type_id, const void * x, DType dtype,
                 const int32_t * expert_bounds, float * y_f32, void * q8,
                 int64_t n_experts, int64_t routes, int64_t tokens, int64_t N,
                 int64_t K, int mmq_x, cudaStream_t stream);
+
+// launch_moe with X = silu(gate) * up of the fp32 gate||up rows `gate_up`
+// ([routes, 2 * K], one per route), fused into the activation quantization.
+void launch_moe_silu_and_mul(const void * w, int ggml_type_id, const float * gate_up,
+                             int64_t gate_up_row_stride, const int32_t * ids_dst,
+                             const int32_t * expert_bounds, float * y_f32, void * q8,
+                             int64_t n_experts, int64_t routes, int64_t tokens,
+                             int64_t N, int64_t K, int mmq_x, cudaStream_t stream);
 
 // Default tile width target for `routes` spread over `n_experts`.
 int moe_default_mmq_x(int64_t routes, int64_t n_experts);

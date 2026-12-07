@@ -160,6 +160,15 @@ Features Index:
       - vllm_gguf_plugin.pipeline.keep_for_stage
     depends_on: [model_resolution, hybrid_models]
     doc: docs/features/glm5next.md
+  gguf_moe_vec_rows:
+    description: >
+      The GGUF MoE vec kernel computes four rows per warp for i-quant experts
+      (one for other types), bit-identical, 7-20% faster per call on
+      Flash-Next's IQ2_S/IQ3_XXS/IQ4_NL experts.
+    entry_points:
+      - vllm_gguf_plugin.ops.ggml_moe_a8_vec
+    depends_on: []
+    doc: docs/features/gguf_moe_vec_rows.md
 ```
 
 ## Invariants

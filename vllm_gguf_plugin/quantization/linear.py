@@ -172,6 +172,20 @@ except AttributeError as error:
     raise error
 
 
+def gguf_shard_weight(weight: torch.Tensor, shard: str) -> torch.Tensor:
+    """One shard of a merged GGUF weight as a contiguous [rows, bytes] tensor:
+    a view of the packed storage when shards have different widths, else the
+    rows of the padded 2D weight (whole rows, also contiguous)."""
+    start, end, size = weight.shard_offset_map[shard]
+    byte_offsets = getattr(weight, "shard_byte_offset_map", None)
+    if byte_offsets is None:
+        return weight[start:end, :size]
+    begin = byte_offsets[shard]
+    return weight.data.view(-1)[begin : begin + (end - start) * size].view(
+        end - start, size
+    )
+
+
 @register_weight_loader_v2_supported_method
 class GGUFLinearMethod(LinearMethodBase):
     """Linear method for GGUF."""
@@ -284,15 +298,31 @@ class GGUFLinearMethod(LinearMethodBase):
             )
             shard_offset_map = dict[str, tuple[int, int, int]]()
             ordered_shard_ids = _gguf_ordered_shard_ids(shard_id)
+            # Shards of one width fill whole rows; shards of different widths
+            # (mixed quant types, e.g. Q4_K q/k with a Q6_K v) are packed
+            # back to back instead, so each one is a contiguous tensor
+            # (`gguf_shard_weight`) and is not copied out on every forward.
+            packed = len({data.size(1) for data in data_container}) > 1
+            flat = padded_data.view(-1)
             current_offset = 0
+            current_byte = 0
+            shard_byte_offset_map = dict[str, int]()
             for idx in ordered_shard_ids:
                 id_in_container = shard_id_map[idx]
+                shard = data_container[id_in_container]
                 start = current_offset
-                end = start + data_container[id_in_container].size(0)
-                size = data_container[id_in_container].size(1)
-                padded_data[start:end, :size] = data_container[id_in_container]
+                end = start + shard.size(0)
+                size = shard.size(1)
+                if packed:
+                    flat[current_byte : current_byte + shard.numel()].copy_(
+                        shard.reshape(-1)
+                    )
+                else:
+                    padded_data[start:end, :size] = shard
                 shard_offset_map[idx] = (start, end, size)
+                shard_byte_offset_map[idx] = current_byte
                 current_offset = end
+                current_byte += shard.numel()
             padded_param = GGUFWeightParameter(
                 data=padded_data,
                 weight_loader=weight.weight_loader,
@@ -306,6 +336,10 @@ class GGUFLinearMethod(LinearMethodBase):
             if hasattr(weight, "ignore_warning"):
                 padded_param.ignore_warning = weight.ignore_warning
             set_weight_attrs(padded_param, {"shard_offset_map": shard_offset_map})
+            if packed:
+                set_weight_attrs(
+                    padded_param, {"shard_byte_offset_map": shard_byte_offset_map}
+                )
             weight.data_container.clear()
             weight.shard_id.clear()
             weight.shard_id_map.clear()
@@ -343,14 +377,11 @@ class GGUFLinearMethod(LinearMethodBase):
                 return out.view(*lead_shape, -1)
             result = []
             for idx in shard_id:
-                start, end, offset = layer.weight.shard_offset_map[idx]
                 weight_type = layer.weight_type.shard_weight_type.get(
                     idx, fallback_wtype
                 )
                 result.append(
-                    fused_mul_mat_gguf_op(
-                        x, weight[start:end, :offset].contiguous(), weight_type
-                    )
+                    fused_mul_mat_gguf_op(x, gguf_shard_weight(weight, idx), weight_type)
                 )
             out = torch.cat(result, axis=1)
         else:

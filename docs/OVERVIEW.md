@@ -181,6 +181,16 @@ Features Index:
       - vllm_gguf_plugin.quantization.linear._mmvq_max_rows
     depends_on: []
     doc: docs/features/gguf_dense_small_batch.md
+  gguf_merged_shards:
+    description: >
+      Merged linears whose GGUF shards have different quant types store the
+      shards packed back to back, so the per-shard GEMMs read contiguous views
+      instead of copying each shard on every forward.
+    entry_points:
+      - vllm_gguf_plugin.quantization.linear.GGUFLinearMethod.apply
+      - vllm_gguf_plugin.quantization.linear.gguf_shard_weight
+    depends_on: []
+    doc: docs/features/gguf_merged_shards.md
 ```
 
 ## Invariants

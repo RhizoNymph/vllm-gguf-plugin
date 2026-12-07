@@ -57,7 +57,12 @@ Overview:
     quantization: >
       quantization/* implements the GGUF quantization backend (linear, MoE,
       embeddings) over ggml block layouts; triton/ and csrc/ hold the
-      dequantisation kernels.
+      dequantisation kernels. The CUDA vec kernel for small batches
+      (csrc/gguf/mmvq.cuh) runs four rows per block (GGML_CUDA_MMV_Y) and up
+      to eight input vectors per block (MMVQ_VECS_PER_BLOCK), so a batch of a
+      few tokens (several decode streams, MTP verification) streams each
+      weight block once; every (row, vector) is reduced exactly as in a
+      one-vector launch, so results are bit-identical.
   data_flow: >
     EngineArgs.create_model_config (patched) resolves the GGUF reference,
     forces quantization/load_format/config_format to "gguf", rewrites `model`

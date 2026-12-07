@@ -429,3 +429,28 @@ def test_moe_triton(
         x, w13_dequant, w2_dequant, topk_weights, topk_ids
     ).reshape(output.shape)
     torch.testing.assert_close(output, ref_output, atol=1, rtol=1e-1)
+
+
+@pytest.mark.parametrize("num_vecs", [2, 3, 8, 9, 17])
+@pytest.mark.parametrize(
+    "quant_type",
+    [GGMLQuantizationType.Q8_0, GGMLQuantizationType.Q4_0, GGMLQuantizationType.Q5_0],
+)
+@torch.inference_mode()
+def test_mmvq_batch_matches_single_vectors(
+    num_vecs: int, quant_type: GGMLQuantizationType
+):
+    """A batched mmvq launch shares weight reads across vectors but must
+    reduce each (row, vector) exactly like a one-vector launch."""
+    from gguf import quantize
+
+    seed_everything(0)
+    rows, cols = 300, 1024
+    dense = torch.randn(rows, cols).numpy()
+    weight = torch.tensor(quantize(dense, quant_type), device="cuda")
+    x = torch.randn((num_vecs, cols), dtype=torch.bfloat16, device="cuda")
+    batched = ops.ggml_mul_mat_vec_a8(weight, x, quant_type, rows)
+    single = torch.cat(
+        [ops.ggml_mul_mat_vec_a8(weight, x[i : i + 1], quant_type, rows) for i in range(num_vecs)]
+    )
+    assert torch.equal(batched, single)

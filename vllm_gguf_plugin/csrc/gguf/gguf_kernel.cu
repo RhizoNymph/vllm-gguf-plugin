@@ -652,7 +652,7 @@ bool ggml_moe_mma_supported(int64_t type) {
   if (cudaGetDevice(&device) != cudaSuccess) {
     return false;
   }
-  return gguf_mma::supported(static_cast<int>(type), device);
+  return gguf_mma::supported_moe(static_cast<int>(type), device);
 }
 
 // topk_ids [tokens, top_k] int32 in [0, num_experts) -> int32
@@ -716,7 +716,7 @@ Tensor ggml_moe_mma(Tensor X, Tensor W, Tensor route, int64_t type,
   }
   const int32_t device_idx = X.get_device_index();
   const DeviceGuard device_guard(device_idx);
-  STD_TORCH_CHECK(gguf_mma::supported(static_cast<int>(type), device_idx),
+  STD_TORCH_CHECK(gguf_mma::supported_moe(static_cast<int>(type), device_idx),
                   "ggml_moe_mma: unsupported quant type for the MMA kernels");
   cudaStream_t stream = get_current_cuda_stream(device_idx);
   // Every row is written: each route belongs to exactly one expert slice.

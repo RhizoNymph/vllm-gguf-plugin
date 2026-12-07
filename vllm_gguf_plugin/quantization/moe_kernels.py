@@ -9,8 +9,8 @@ VEC                one per routed (token, slot): ggml ``moe_a8_vec``
 MMQ                one per block of tokens routed to it: ggml ``moe_a8``
                    (standard and K quants; CUDA MMQ or the Triton kernels)
 MMA                one per tile of up to 128 routes: llama.cpp's tensor-core
-                   MMQ with expert ids (``ggml_moe_mma``; standard and K
-                   quants on sm_75+)
+                   MMQ with expert ids (``ggml_moe_mma``; standard, K and
+                   i-quants on sm_75+)
 DEQUANT_GROUPED    one: dequantize per expert chunk, then vLLM's Triton
                    grouped GEMM (see ``moe_grouped``)
 NAIVE              per token, unquantized fallback
@@ -213,6 +213,49 @@ def _mmq(x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act):
 #: indexes its output and quantized activations with 32-bit offsets
 #: (``routes * max(rows, K)`` must stay below 2**31).
 MMA_MAX_CHUNK_TOKENS = 16384
+
+
+#: The MMA kernels walk K in steps of ``MMQ_ITER_K`` (256) values, so when a
+#: row is not a whole number of steps (Qwen3.8-Flash-Next's IQ4_NL/Q4_0 down
+#: projections: K = 640) every row's last step reads into the next row, where
+#: the zero-padded activations cancel it. The last row of the tensor reads
+#: past its end: llama.cpp pads every quantized tensor's allocation by the
+#: row size of ``MATRIX_ROW_PADDING - K % MATRIX_ROW_PADDING`` values and
+#: zeroes it. ``pad_for_mma`` gives a packed expert tensor the same tail.
+MATRIX_ROW_PADDING = 512
+
+
+def mma_tail_bytes(packed: torch.Tensor, ggml_type: int) -> int:
+    """Zeroed bytes the MMA kernels need after *packed*'s last row."""
+    from gguf import GGML_QUANT_SIZES, GGMLQuantizationType
+
+    block_size, block_bytes = GGML_QUANT_SIZES[GGMLQuantizationType(ggml_type)]
+    row = packed.shape[-1] // block_bytes * block_size
+    rem = row % MATRIX_ROW_PADDING
+    if rem == 0:
+        return 0
+    return (MATRIX_ROW_PADDING - rem) // block_size * block_bytes
+
+
+def has_mma_tail(packed: torch.Tensor, ggml_type: int) -> bool:
+    """Whether *packed*'s storage extends far enough past its last row."""
+    need = mma_tail_bytes(packed, ggml_type)
+    if need == 0:
+        return True
+    end = (packed.storage_offset() + packed.numel()) * packed.element_size()
+    return packed.untyped_storage().nbytes() - end >= need
+
+
+def pad_for_mma(packed: torch.Tensor, ggml_type: int) -> torch.Tensor:
+    """*packed* (contiguous uint8), copied into storage with a zeroed
+    ``mma_tail_bytes`` tail; returned unchanged when it already has one."""
+    if has_mma_tail(packed, ggml_type):
+        return packed
+    tail = mma_tail_bytes(packed, ggml_type)
+    flat = torch.empty(packed.numel() + tail, dtype=packed.dtype, device=packed.device)
+    flat[packed.numel():].zero_()
+    flat[: packed.numel()].copy_(packed.reshape(-1))
+    return flat[: packed.numel()].view(packed.shape)
 
 
 def _mma_chunk(x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act):

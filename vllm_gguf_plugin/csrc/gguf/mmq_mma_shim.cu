@@ -90,7 +90,7 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 }
 
 // From ggml.c. Only the block sizes for types we instantiate MMQ kernels for;
-// anything else is rejected by gguf_mma::supported() before reaching here.
+// anything else is rejected by gguf_mma::supported{,_moe}() before reaching here.
 extern "C" int64_t ggml_blck_size(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q4_0: return QK4_0;
@@ -102,7 +102,15 @@ extern "C" int64_t ggml_blck_size(enum ggml_type type) {
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
-        case GGML_TYPE_Q6_K: return QK_K;
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ4_XS: return QK_K;
+        case GGML_TYPE_IQ4_NL: return QK4_NL;
         default:
             GGML_ABORT("ggml_blck_size: unsupported type %d", (int) type);
     }

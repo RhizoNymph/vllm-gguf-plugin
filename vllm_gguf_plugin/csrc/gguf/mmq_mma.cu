@@ -231,6 +231,21 @@ bool supported(int ggml_type_id, int device) {
     return false;
 }
 
+bool supported_moe(int ggml_type_id, int device) {
+    if (supported(ggml_type_id, device)) {
+        return true;
+    }
+    if (!turing_mma_available(ggml_cuda_info().devices[device].cc)) {
+        return false;
+    }
+    for (ggml_type t : kSupportedMoeOnly) {
+        if ((int) t == ggml_type_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
 size_t quantized_activation_bytes(int64_t M, int64_t K, int device) {
     const int cc = ggml_cuda_info().devices[device].cc;
     const int64_t k_padded = GGML_PAD(K, MATRIX_ROW_PADDING);

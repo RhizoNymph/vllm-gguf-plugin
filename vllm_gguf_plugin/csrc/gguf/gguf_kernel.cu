@@ -13,6 +13,7 @@
 #include "vecdotq.cuh"
 #include "dequantize.cuh"
 #include "mmvq.cuh"
+#include "mmvq_il.cuh"
 #include "mmq.cuh"
 #include "moe.cuh"
 #include "moe_vec.cuh"
@@ -112,8 +113,21 @@ Tensor ggml_mul_mat_vec_a8(Tensor W,  // quant weight
   const int64_t padded = (col + 512 - 1) / 512 * 512;
   const int32_t device_idx = X.get_device_index();
   const DeviceGuard device_guard(device_idx);
-  Tensor Y = torch::stable::new_zeros(W, {vecs, row}, X.scalar_type());
   cudaStream_t stream = get_current_cuda_stream(device_idx);
+  if (type == 14 && vecs >= 1 && vecs <= MMVQ_IL_MAX_VECS && mmvq_il_enabled()) {
+    // Q6_K small batches: token-interleaved activations, weights decoded once
+    // for all vectors (mmvq_il.cuh). Every output is written.
+    Tensor Y = torch::stable::new_empty(W, {vecs, row}, X.scalar_type());
+    Tensor scratch = torch::stable::new_empty(
+        W, {mmvq_il_buffer_ints(padded, (int)vecs)}, ScalarType::Int);
+    VLLM_DISPATCH_FLOATING_TYPES(X.scalar_type(), "ggml_mul_mat_vec_a8_il", [&] {
+      mul_mat_vec_q6_K_il_cuda<scalar_t>(
+          (scalar_t*)X.data_ptr(), (void*)W.data_ptr(), (int*)scratch.data_ptr(),
+          (scalar_t*)Y.data_ptr(), col, row, vecs, stream);
+    });
+    return Y;
+  }
+  Tensor Y = torch::stable::new_zeros(W, {vecs, row}, X.scalar_type());
   Tensor quant_X =
       torch::stable::new_empty(W, {vecs, padded / 32 * 9}, ScalarType::Int);
   VLLM_DISPATCH_FLOATING_TYPES(X.scalar_type(), "ggml_mul_mat_vec_a8", [&] {

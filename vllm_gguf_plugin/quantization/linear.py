@@ -81,6 +81,16 @@ _MMA_MIN_ROWS = {
     int(WeightType.Q8_0): (4, 8),
 }
 _MMA_LARGE_WEIGHT_BYTES = 4 * 1024 * 1024
+# Q6_K batches of up to this many rows take the interleaved mmvq kernel
+# (csrc/gguf/mmvq_il.cuh: each weight block decoded once for every row, one
+# vector load per activation int), which beats the tensor-core MMQ at every
+# size up to 8. RTX 3090, us per call, il / mma: Q6_K [10240x2560] M1 27.6 /
+# 44.6, M4 30.6 / 45.2, M8 46.2 / 45.7; [2560x6144] M4 21.4 / 32.9, M8 28.1 /
+# 33.1. Opt-in like the other small-batch switches (measured on one GPU
+# model): VLLM_GGUF_MMVQ_IL=1, read here and once by the extension.
+_MMVQ_IL_MAX_ROWS = 8
+_MMVQ_IL = os.environ.get("VLLM_GGUF_MMVQ_IL", "0") not in ("", "0")
+_MMVQ_IL_TYPES = {int(WeightType.Q6_K)}
 
 
 def _whole_mma_steps(weight: torch.Tensor, weight_type: int) -> bool:
@@ -92,6 +102,8 @@ def _whole_mma_steps(weight: torch.Tensor, weight_type: int) -> bool:
 
 def _mmvq_max_rows(weight: torch.Tensor, weight_type: int) -> int:
     """Largest batch the mmvq kernel takes for this weight."""
+    if _MMVQ_IL and int(weight_type) in _MMVQ_IL_TYPES:
+        return _MMVQ_IL_MAX_ROWS
     if _MMA_MMQ and int(weight_type) in _MMA_MIN_ROWS and _whole_mma_steps(weight, weight_type):
         large, small = _MMA_MIN_ROWS[int(weight_type)]
         nbytes = weight.numel() * weight.element_size()

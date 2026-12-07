@@ -137,6 +137,17 @@ Features Index:
       - vllm_gguf_plugin.pipeline.keep_for_stage
     depends_on: [model_resolution, hybrid_models]
     doc: docs/features/glm5next.md
+  gguf_dense_small_batch:
+    description: >
+      With VLLM_GGUF_MMA_MMQ=1, dense Q6_K/Q8_0 GEMMs of 2..31 rows go to the
+      tensor-core MMQ (flat cost) instead of mmvq (cost per row), from 2 rows
+      for weights >= 4 MiB; weights whose rows are not whole 256-value MMA
+      steps stay on the DP4A MMQ.
+    entry_points:
+      - vllm_gguf_plugin.quantization.linear._fused_mul_mat_gguf
+      - vllm_gguf_plugin.quantization.linear._mmvq_max_rows
+    depends_on: []
+    doc: docs/features/gguf_dense_small_batch.md
 ```
 
 ## Invariants

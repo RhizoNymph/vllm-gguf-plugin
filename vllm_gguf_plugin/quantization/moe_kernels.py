@@ -35,7 +35,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
 
 from .. import ops
 from .moe_grouped import dequant_grouped_moe
-from .utils import MMQ_QUANT_TYPES, MMVQ_QUANT_TYPES, logger
+from .utils import IMATRIX_QUANT_TYPES, MMQ_QUANT_TYPES, MMVQ_QUANT_TYPES, logger
 
 #: Host-resident experts use the grouped path once ``tokens * top_k`` reaches
 #: this many routes per expert (the vec kernel then moves at least as many
@@ -61,6 +61,11 @@ MMQ_GROUPED_ROUTES_PER_EXPERT = 24.0
 #: 16 tokens vec 0.42-0.49 / mma 0.50-0.54, 24 tokens vec 0.62-0.72 /
 #: mma 0.63-0.68, 32 tokens vec 0.84-0.95 / mma 0.69-0.77.
 MMA_MIN_ROUTES_PER_EXPERT = 0.75
+#: ...and for i-quant experts from this many: their tile loaders decode
+#: grid lookups, so the tensor-core path pays more per tile. Measured on
+#: Qwen3.8-Flash-Next layer 5 (IQ2_S gate/up, IQ4_NL down, 512 experts,
+#: top-10): vec 2.97 / mma 3.14 ms at 64 tokens, 4.56 / 3.79 at 96.
+MMA_MIN_ROUTES_PER_EXPERT_IQ = 1.4
 #: ...up to this many, where dequantizing every expert once pays off: same
 #: layers, 4096 tokens (128 routes/expert) mma 5.6-5.9 / grouped 6.0-6.1,
 #: 5120 (160) mma 6.8-7.3 / grouped 7.0, 6144 (192) mma 7.6-8.1 / grouped
@@ -105,7 +110,12 @@ def select_moe_kernel(
     if mma_available:
         if routes_per_expert >= MMA_GROUPED_ROUTES_PER_EXPERT:
             return GGUFMoEKernel.DEQUANT_GROUPED
-        if routes_per_expert >= MMA_MIN_ROUTES_PER_EXPERT:
+        mma_min = (
+            MMA_MIN_ROUTES_PER_EXPERT_IQ
+            if types & {int(t) for t in IMATRIX_QUANT_TYPES}
+            else MMA_MIN_ROUTES_PER_EXPERT
+        )
+        if routes_per_expert >= mma_min:
             return GGUFMoEKernel.MMA
         return GGUFMoEKernel.VEC
     if types <= {int(t) for t in MMQ_QUANT_TYPES} and num_tokens > MMQ_MIN_TOKENS:

@@ -25,6 +25,19 @@ static __global__ void moe_vec_q(const void* __restrict__ vx,
   if (row0 >= nrows) {
     return;
   }
+  // Padded token slots carry expert id -1 (vLLM's MoE padding mask): their
+  // rows are written as zeros instead of reading W[-1].
+  if (expert < 0) {
+    if (threadIdx.x == 0) {
+#pragma unroll
+      for (int r = 0; r < rows; ++r) {
+        if (rows == 1 || row0 + r < nrows) {
+          dst[blockIdx.z * nrows + row0 + r] = 0;
+        }
+      }
+    }
+    return;
+  }
 
   const int blocks_per_row = ncols / qk;
   const int blocks_per_warp = vdr * WARP_SIZE / qi;
@@ -630,4 +643,16 @@ static void moe_vec_iq3_s_q8_1_cuda(const void* vx, const void* vy,
                                     cudaStream_t stream) {
   moe_vec_launch<scalar_t, QK_K, QI3_XS, block_iq3_s, 1, vec_dot_iq3_s_q8_1>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
+}
+
+template <typename scalar_t>
+static void moe_vec_nvfp4_q8_1_cuda(const void* vx, const void* vy,
+                                    scalar_t* dst, const int* topk_ids,
+                                    const int top_k, const int tokens,
+                                    const int ncols, const int nrows,
+                                    const int token_stride,
+                                    cudaStream_t stream) {
+  moe_vec_launch<scalar_t, QK_NVFP4, QI_NVFP4, block_nvfp4, VDR_NVFP4_Q8_1_MMVQ,
+                 vec_dot_nvfp4_q8_1>(vx, vy, dst, topk_ids, top_k, tokens, ncols,
+                                     nrows, token_stride, stream);
 }

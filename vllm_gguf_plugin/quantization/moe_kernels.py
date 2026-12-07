@@ -7,7 +7,8 @@ kernel             reads of an expert's packed weights per forward call
 =================  ==========================================================
 VEC                one per routed (token, slot): ggml ``moe_a8_vec``
 MMQ                one per block of tokens routed to it: ggml ``moe_a8``
-                   (standard and K quants; CUDA MMQ or the Triton kernels)
+                   (standard and K quants; CUDA MMQ or the Triton kernels;
+                   NVFP4 on its Triton kernel)
 MMA                one per tile of up to 128 routes: llama.cpp's tensor-core
                    MMQ with expert ids (``ggml_moe_mma``; standard, K and
                    i-quants on sm_75+)
@@ -36,7 +37,13 @@ from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
 
 from .. import ops
 from .moe_grouped import dequant_grouped_moe
-from .utils import IMATRIX_QUANT_TYPES, MMQ_QUANT_TYPES, MMVQ_QUANT_TYPES, logger
+from .utils import (
+    FP4_QUANT_TYPES,
+    IMATRIX_QUANT_TYPES,
+    MMQ_QUANT_TYPES,
+    MMVQ_QUANT_TYPES,
+    logger,
+)
 
 #: Host-resident experts use the grouped path once ``tokens * top_k`` reaches
 #: this many routes per expert (the vec kernel then moves at least as many
@@ -141,6 +148,10 @@ def select_moe_kernel(
         if routes_per_expert >= mma_min:
             return GGUFMoEKernel.MMA
         return GGUFMoEKernel.VEC
+    if types <= {int(t) for t in FP4_QUANT_TYPES} and num_tokens > MMQ_MIN_TOKENS:
+        # NVFP4 has no CUDA MMQ / MMA kernel: ggml_moe_a8 runs its Triton
+        # grouped kernel (and ggml_moe_get_block_size returns its BLOCK_M).
+        return GGUFMoEKernel.MMQ
     if types <= {int(t) for t in MMQ_QUANT_TYPES} and num_tokens > MMQ_MIN_TOKENS:
         if (
             max_weight_bytes > MMQ_MAX_WEIGHT_BYTES

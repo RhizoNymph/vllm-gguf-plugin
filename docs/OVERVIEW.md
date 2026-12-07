@@ -137,6 +137,16 @@ Features Index:
       - vllm_gguf_plugin.pipeline.keep_for_stage
     depends_on: [model_resolution, hybrid_models]
     doc: docs/features/glm5next.md
+  gguf_merged_shards:
+    description: >
+      Merged linears whose GGUF shards have different quant types store the
+      shards packed back to back, so the per-shard GEMMs read contiguous views
+      instead of copying each shard on every forward.
+    entry_points:
+      - vllm_gguf_plugin.quantization.linear.GGUFLinearMethod.apply
+      - vllm_gguf_plugin.quantization.linear.gguf_shard_weight
+    depends_on: []
+    doc: docs/features/gguf_merged_shards.md
 ```
 
 ## Invariants

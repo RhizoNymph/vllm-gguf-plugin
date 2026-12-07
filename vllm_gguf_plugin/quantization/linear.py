@@ -83,9 +83,16 @@ _MMA_MIN_ROWS = {
 _MMA_LARGE_WEIGHT_BYTES = 4 * 1024 * 1024
 
 
+def _whole_mma_steps(weight: torch.Tensor, weight_type: int) -> bool:
+    """Whether rows are whole 256-value MMA steps (else the MMA path is not
+    taken for this weight; see ggml_mul_mat_a8)."""
+    block_size, type_size = gguf.GGML_QUANT_SIZES[WeightType(int(weight_type))]
+    return weight.shape[-1] // type_size * block_size % 256 == 0
+
+
 def _mmvq_max_rows(weight: torch.Tensor, weight_type: int) -> int:
     """Largest batch the mmvq kernel takes for this weight."""
-    if _MMA_MMQ and int(weight_type) in _MMA_MIN_ROWS:
+    if _MMA_MMQ and int(weight_type) in _MMA_MIN_ROWS and _whole_mma_steps(weight, weight_type):
         large, small = _MMA_MIN_ROWS[int(weight_type)]
         nbytes = weight.numel() * weight.element_size()
         return (large if nbytes >= _MMA_LARGE_WEIGHT_BYTES else small) - 1

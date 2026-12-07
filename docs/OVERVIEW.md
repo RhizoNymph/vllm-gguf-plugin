@@ -100,11 +100,14 @@ Features Index:
       qwen4exp) on vLLM's Qwen4Exp: config from the HF repo validated against
       GGUF metadata, hyper-connection / QSA indexer / PLE mapping, newer
       converters' fused [a | b] tensors split back into HF tensors, in-file MTP
-      blocks skipped, the Qwen4 MoE architecture kept (it selects vLLM's
+      blocks skipped by the target and loaded as the Qwen4ExpMTP speculative
+      draft (Qwen4ExpMtpGGUFAdapter), the Qwen4 MoE architecture kept (it selects vLLM's
       native qwen4 tokenizer mode), the PLE n-gram table kept packed in its
       GGUF type, the mmproj vision tower, and ggml Q2_0 served as exact Q4_0.
     entry_points:
       - vllm_gguf_plugin.weights_adapter.qwen4_exp.Qwen4ExpGGUFAdapter
+      - vllm_gguf_plugin.weights_adapter.qwen4_exp.Qwen4ExpMtpGGUFAdapter
+      - vllm_gguf_plugin.plugin._patch_engine_args (MTP draft config source)
       - vllm_gguf_plugin.quantization.ple_embedding.install_qwen4exp_ple_support
       - vllm_gguf_plugin.gguf_compat.ensure_new_ggml_types
     depends_on: [model_resolution, hybrid_models]

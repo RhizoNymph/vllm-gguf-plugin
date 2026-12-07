@@ -61,6 +61,39 @@ from .utils import (
 _MMQ_SAFE = int(os.environ.get("VLLM_GGUF_MMQ_SAFE", "0"))
 
 
+# VLLM_GGUF_MMA_MMQ=1 routes ggml_mul_mat_a8 to llama.cpp's tensor-core MMQ
+# (gguf_kernel.cu). Its cost is flat from 2 to 16 rows, while mmvq re-does the
+# dequantize-and-dot work for every row, so with it on, small batches (MTP
+# verification, a few concurrent decodes) switch from mmvq earlier. RTX 3090,
+# Qwen3.8-Flash-Next shapes, us per call (mmvq_bench.py, CUDA graph replay):
+#   Q6_K [10240x2560]  M1 vec 37 / mma 45, M2 50 / 45, M3 63 / 45, M8 141 / 46
+#   Q6_K [248320x2560] M1 741 / 764, M2 1102 / 765, M3 1426 / 773
+#   Q6_K [640x2560]    M4 12.7 / 13.7, M6 16.5 / 13.5
+#   Q8_0 [10240x2560]  M3 44.6 / 48.1, M4 57.3 / 48.3
+#   Q8_0 [2560x640]    M6 10.5 / 13.1, M8 13.0 / 13.1
+# Rows from which the MMA path is used, for weights of at least
+# _MMA_LARGE_WEIGHT_BYTES and for smaller ones (the MMA path's fixed cost,
+# ~13 us for its quantize/convert launches, dominates small weights). Other
+# types keep the mmvq thresholds below.
+_MMA_MMQ = os.environ.get("VLLM_GGUF_MMA_MMQ", "0") not in ("", "0")
+_MMA_MIN_ROWS = {
+    int(WeightType.Q6_K): (2, 6),
+    int(WeightType.Q8_0): (4, 8),
+}
+_MMA_LARGE_WEIGHT_BYTES = 4 * 1024 * 1024
+
+
+def _mmvq_max_rows(weight: torch.Tensor, weight_type: int) -> int:
+    """Largest batch the mmvq kernel takes for this weight."""
+    if _MMA_MMQ and int(weight_type) in _MMA_MIN_ROWS:
+        large, small = _MMA_MIN_ROWS[int(weight_type)]
+        nbytes = weight.numel() * weight.element_size()
+        return (large if nbytes >= _MMA_LARGE_WEIGHT_BYTES else small) - 1
+    if weight_type in IMATRIX_QUANT_TYPES:
+        return 8 if weight.shape[0] > 5120 else 16
+    return 2 if weight.shape[0] > 5120 else 6
+
+
 def _dequant_gemm(
     x: torch.Tensor, weight: torch.Tensor, weight_type: int
 ) -> torch.Tensor:
@@ -79,10 +112,7 @@ def _prefer_dequant_gemm(x: torch.Tensor, weight_type: int) -> bool:
 def _fused_mul_mat_gguf(
     x: torch.Tensor, weight: torch.Tensor, weight_type: int
 ) -> torch.Tensor:
-    if weight_type in IMATRIX_QUANT_TYPES:
-        mmvq_safe = 8 if weight.shape[0] > 5120 else 16
-    else:
-        mmvq_safe = 2 if weight.shape[0] > 5120 else 6
+    mmvq_safe = _mmvq_max_rows(weight, weight_type)
     if x.shape[0] == 0:
         return torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     if weight_type in UNQUANTIZED_TYPES:

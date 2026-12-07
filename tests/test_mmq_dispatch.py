@@ -157,3 +157,38 @@ def test_dequant_path_matches_mmq_within_tolerance():
     assert y_mmq.shape == y_deq.shape
     denom = y_mmq.norm().clamp_min(1e-6)
     assert float((y_mmq - y_deq).norm() / denom) < 0.05
+
+
+# --- VLLM_GGUF_MMA_MMQ small-batch thresholds ---------------------------------
+
+
+def _packed(rows: int, cols: int, quant_type: GGMLQuantizationType) -> torch.Tensor:
+    from gguf import GGML_QUANT_SIZES
+
+    block, size = GGML_QUANT_SIZES[quant_type]
+    return torch.empty(rows, cols // block * size, dtype=torch.uint8)
+
+
+@pytest.mark.parametrize(
+    "quant_type,rows,cols,mma_off,mma_on",
+    [
+        # Large Q6_K (attn_qkv, lm_head): mmvq only for one row with MMA on.
+        (GGMLQuantizationType.Q6_K, 10240, 2560, 2, 1),
+        (GGMLQuantizationType.Q6_K, 248320, 2560, 2, 1),
+        # Small Q6_K (shared-expert gate): MMA's fixed cost wins from 6 rows.
+        (GGMLQuantizationType.Q6_K, 640, 2560, 6, 5),
+        (GGMLQuantizationType.Q8_0, 10240, 2560, 2, 3),
+        (GGMLQuantizationType.Q8_0, 2560, 640, 6, 7),
+        # Types without measurements keep the mmvq thresholds.
+        (GGMLQuantizationType.Q4_K, 10240, 2560, 2, 2),
+        (GGMLQuantizationType.IQ4_XS, 10240, 2560, 8, 8),
+    ],
+)
+def test_mma_moves_the_mmvq_threshold_only_when_enabled(
+    monkeypatch, quant_type, rows, cols, mma_off, mma_on
+):
+    weight = _packed(rows, cols, quant_type)
+    monkeypatch.setattr(gguf_linear, "_MMA_MMQ", False)
+    assert gguf_linear._mmvq_max_rows(weight, int(quant_type)) == mma_off
+    monkeypatch.setattr(gguf_linear, "_MMA_MMQ", True)
+    assert gguf_linear._mmvq_max_rows(weight, int(quant_type)) == mma_on

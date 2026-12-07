@@ -302,9 +302,14 @@ class Qwen4ExpGGUFMetadata:
 
 
 def validate_qwen4exp_config(
-    meta: Qwen4ExpGGUFMetadata, text_config: PretrainedConfig
+    meta: Qwen4ExpGGUFMetadata,
+    text_config: PretrainedConfig,
+    check_ple: bool = True,
 ) -> None:
-    """Raise if the HF config describes a different model than the GGUF."""
+    """Raise if the HF config describes a different model than the GGUF.
+
+    ``check_ple`` False skips the PLE keys, which a standalone MTP head (it
+    runs without PLE) does not carry."""
     c = text_config
     num_layers = c.num_hidden_layers
     attention_layers = [t != "linear_attention" for t in c.layer_types]
@@ -336,7 +341,7 @@ def validate_qwen4exp_config(
         ),
         "rope.freq_base": float(rope.get("rope_theta", 0.0)),
     }
-    if c.ple_layer_ids:
+    if c.ple_layer_ids and check_ple:
         expected |= {
             "ple.layers": [i - 1 for i in c.ple_layer_ids],
             "ple.ngram_size": c.ngram_size,
@@ -742,13 +747,22 @@ class Qwen4ExpMtpGGUFAdapter(Qwen4ExpGGUFAdapter):
             "lm_head",
         )
 
+    def shares_target_tensors(self, files: GGUFModelFiles) -> bool:
+        """A standalone ``shared`` MTP head (unsloth's
+        ``mtp-<model>-shared-*.gguf``) carries only ``blk.<trunk>.*`` and marks
+        ``nextn_shared_target_tensors``: the token embedding comes from the
+        target's GGUF (the LM head is shared after loading either way)."""
+        return bool(self._load_metadata(files).get("nextn_shared_target_tensors", False))
+
     def patch_hf_config(
         self,
         files: GGUFModelFiles,
         hf_config: PretrainedConfig,
     ) -> PretrainedConfig:
         validate_qwen4exp_config(
-            self._load_metadata(files), hf_config.get_text_config()
+            self._load_metadata(files),
+            hf_config.get_text_config(),
+            check_ple=not self.shares_target_tensors(files),
         )
         hf_config.architectures = [QWEN4EXP_MTP_ARCHITECTURE]
         return hf_config

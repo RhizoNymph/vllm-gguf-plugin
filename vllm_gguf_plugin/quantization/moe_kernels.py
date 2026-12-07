@@ -8,6 +8,9 @@ kernel             reads of an expert's packed weights per forward call
 VEC                one per routed (token, slot): ggml ``moe_a8_vec``
 MMQ                one per block of tokens routed to it: ggml ``moe_a8``
                    (standard and K quants; CUDA MMQ or the Triton kernels)
+MMA                one per tile of up to 128 routes: llama.cpp's tensor-core
+                   MMQ with expert ids (``ggml_moe_mma``; standard and K
+                   quants on sm_75+)
 DEQUANT_GROUPED    one: dequantize per expert chunk, then vLLM's Triton
                    grouped GEMM (see ``moe_grouped``)
 NAIVE              per token, unquantized fallback
@@ -59,6 +62,7 @@ MMQ_MAX_WEIGHT_BYTES = (1 << 31) - 1
 class GGUFMoEKernel(StrEnum):
     VEC = "vec"
     MMQ = "mmq"
+    MMA = "mma"
     DEQUANT_GROUPED = "dequant_grouped"
     NAIVE = "naive"
 
@@ -179,6 +183,49 @@ def _mmq(x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act):
     return _reduce_slots(out, topk_weights, num_tokens, top_k)
 
 
+#: Tokens per ggml_moe_mma_route call. Larger batches run in chunks: the
+#: routing helper keeps one 4-byte entry per token in shared memory (about 24k
+#: tokens fit on sm_86).
+MMA_MAX_CHUNK_TOKENS = 16384
+
+
+def _mma_chunk(x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act):
+    top_k = topk_ids.shape[1]
+    route = ops.ggml_moe_mma_route(topk_ids, w13.shape[0])
+    # Both GEMMs return fp32 rows per route; the activation runs on them in
+    # fp32 and the down GEMM quantizes them straight from there.
+    h = act(ops.ggml_moe_mma(x, w13, route, w13_type, top_k))
+    y = ops.ggml_moe_mma(h, w2, route, w2_type, top_k)
+    return ops.ggml_moe_weighted_sum(y, topk_weights, x.dtype)
+
+
+def _mma(x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act):
+    if x.stride(-1) != 1:
+        x = x.contiguous()
+    topk_ids = topk_ids.to(torch.int32).contiguous()
+    topk_weights = topk_weights.to(torch.float32).contiguous()
+    chunk = min(MMA_MAX_CHUNK_TOKENS, ops.ggml_moe_mma_max_tokens())
+    num_tokens = x.shape[0]
+    if num_tokens <= chunk:
+        return _mma_chunk(
+            x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act
+        )
+    out = torch.empty_like(x)
+    for start in range(0, num_tokens, chunk):
+        end = min(start + chunk, num_tokens)
+        out[start:end] = _mma_chunk(
+            x[start:end],
+            w13,
+            w2,
+            topk_weights[start:end],
+            topk_ids[start:end],
+            w13_type,
+            w2_type,
+            act,
+        )
+    return out
+
+
 def _vec(x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act):
     num_tokens = x.shape[0]
     top_k = topk_ids.shape[1]
@@ -245,6 +292,8 @@ def run_gguf_moe(
             return _vec(*args)
         case GGUFMoEKernel.MMQ:
             return _mmq(*args)
+        case GGUFMoEKernel.MMA:
+            return _mma(*args)
         case GGUFMoEKernel.DEQUANT_GROUPED:
             return dequant_grouped_moe(
                 *args,

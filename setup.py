@@ -70,12 +70,19 @@ if _should_build_extension():
                     "vllm_gguf_plugin/csrc/gguf/mmq_mma_quantize.cu",
                     "vllm_gguf_plugin/csrc/gguf/mmq_mma_shim.cu",
                     "vllm_gguf_plugin/csrc/gguf/llamacpp/quantize.cu",
+                    "vllm_gguf_plugin/csrc/gguf/llamacpp/mmid.cu",
                 ]
                 + sorted(
                     str(p)
                     for p in pathlib.Path(
                         "vllm_gguf_plugin/csrc/gguf/llamacpp/template-instances"
                     ).glob("mmq-instance-*.cu")
+                )
+                + sorted(
+                    str(p)
+                    for p in pathlib.Path(
+                        "vllm_gguf_plugin/csrc/gguf/moe_mma_instances"
+                    ).glob("moe-mma-instance-*.cu")
                 ),
                 include_dirs=[
                     "vllm_gguf_plugin/csrc",

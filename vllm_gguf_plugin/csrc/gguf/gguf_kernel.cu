@@ -18,6 +18,9 @@
 #include "moe_vec.cuh"
 #include "mmq_mma.h"
 
+#include <torch/headeronly/util/Exception.h>
+
+#include <algorithm>
 #include <cstdlib>
 
 using torch::headeronly::ScalarType;
@@ -87,13 +90,50 @@ static void quantize_row_q8_1_cuda(const scalar_t* x, void* vy, const int kx,
   }
 }
 
+// Elements per ggml block for the types ggml_get_to_cuda handles, 0 otherwise.
+// The K-quant and i-quant dequantize kernels each write QK_K outputs per CUDA
+// block (IQ4_NL included), the legacy ones a qk-element block.
+static int64_t ggml_block_elems(int64_t type) {
+  switch (type) {
+    case 2:
+    case 3:
+    case 6:
+    case 7:
+    case 8:
+      return 32;
+    case 10:
+    case 11:
+    case 12:
+    case 13:
+    case 14:
+    case 16:
+    case 17:
+    case 18:
+    case 19:
+    case 20:
+    case 21:
+    case 22:
+    case 23:
+    case 29:
+      return 256;
+    default:
+      return 0;
+  }
+}
+
 Tensor ggml_dequantize(Tensor W,  // quant weight
                        int64_t type, int64_t m, int64_t n,
                        std::optional<ScalarType> dtype) {
   const int32_t device_idx = W.get_device_index();
   const DeviceGuard device_guard(device_idx);
   const auto dtype_ = dtype.value_or(ScalarType::Half);
-  Tensor DW = torch::stable::new_zeros(W, {m, n}, dtype_);
+  // Each dequantize kernel writes every element of the ggml blocks it covers,
+  // so the output is fully written as long as it is a whole number of blocks.
+  const int64_t block = ggml_block_elems(type);
+  STD_TORCH_CHECK(block > 0, "ggml_dequantize: unsupported quant type");
+  STD_TORCH_CHECK((m * n) % block == 0,
+                  "ggml_dequantize: size is not a whole number of ggml blocks");
+  Tensor DW = torch::stable::new_empty(W, {m, n}, dtype_);
   cudaStream_t stream = get_current_cuda_stream(device_idx);
 
   VLLM_DISPATCH_FLOATING_TYPES(DW.scalar_type(), "ggml_dequantize", [&] {
@@ -112,7 +152,8 @@ Tensor ggml_mul_mat_vec_a8(Tensor W,  // quant weight
   const int64_t padded = (col + 512 - 1) / 512 * 512;
   const int32_t device_idx = X.get_device_index();
   const DeviceGuard device_guard(device_idx);
-  Tensor Y = torch::stable::new_zeros(W, {vecs, row}, X.scalar_type());
+  // mul_mat_vec_q's grid covers every (vec, row) and each writes its dot product.
+  Tensor Y = torch::stable::new_empty(W, {vecs, row}, X.scalar_type());
   cudaStream_t stream = get_current_cuda_stream(device_idx);
   Tensor quant_X =
       torch::stable::new_empty(W, {vecs, padded / 32 * 9}, ScalarType::Int);
@@ -215,6 +256,8 @@ Tensor ggml_mul_mat_vec_a8(Tensor W,  // quant weight
             (void*)W.data_ptr(), (void*)quant_X.data_ptr(),
             (scalar_t*)Y.data_ptr(), col, row, vecs, stream);
         break;
+      default:
+        STD_TORCH_CHECK(false, "unsupported ggml quant type");
     }
   });
   return Y;
@@ -239,7 +282,10 @@ Tensor ggml_mul_mat_a8(Tensor W,  // quant weight
   int64_t batch = X.sizes()[0];
   const int32_t device_idx = X.get_device_index();
   const DeviceGuard device_guard(device_idx);
-  Tensor Y = torch::stable::new_zeros(W, {batch, row}, X.scalar_type());
+  // Both paths write every element: the MMA path converts a fully written fp32
+  // result, and the DP4A mul_mat_q grid tiles all rows x columns, writing every
+  // in-bounds element.
+  Tensor Y = torch::stable::new_empty(W, {batch, row}, X.scalar_type());
   cudaStream_t stream = get_current_cuda_stream(device_idx);
 
   if (mma_mmq_enabled() &&
@@ -330,6 +376,8 @@ Tensor ggml_mul_mat_a8(Tensor W,  // quant weight
             (void*)W.data_ptr(), (void*)quant_X.data_ptr(),
             (scalar_t*)Y.data_ptr(), col, row, batch, padded, row, stream);
         break;
+      default:
+        STD_TORCH_CHECK(false, "unsupported ggml quant type");
     }
   });
   return Y;
@@ -344,8 +392,14 @@ Tensor ggml_moe_a8(Tensor X,  // input
   int64_t padded = (col + 512 - 1) / 512 * 512;
   const int32_t device_idx = X.get_device_index();
   const DeviceGuard device_guard(device_idx);
-  Tensor Y =
-      torch::stable::new_zeros(W, {tokens * top_k, row}, X.scalar_type());
+  // Every (token, slot) appears once in sorted_token_ids and its output row is
+  // written by the tile of its expert -- except that moe_q skips experts above
+  // 255, so stacks with more experts keep the zero fill.
+  Tensor Y = W.sizes()[0] <= 256
+                 ? torch::stable::new_empty(W, {tokens * top_k, row},
+                                            X.scalar_type())
+                 : torch::stable::new_zeros(W, {tokens * top_k, row},
+                                            X.scalar_type());
   cudaStream_t stream = get_current_cuda_stream(device_idx);
   Tensor quant_X =
       torch::stable::new_empty(W, {tokens, padded / 32 * 9}, ScalarType::Int);
@@ -433,6 +487,8 @@ Tensor ggml_moe_a8(Tensor X,  // input
             (int*)num_tokens_post_padded.data_ptr(), W.stride(0), col, row,
             tokens, padded, row, top_k, sorted_token_ids.sizes()[0], stream);
         break;
+      default:
+        STD_TORCH_CHECK(false, "unsupported ggml quant type");
     }
   });
   return Y;
@@ -446,8 +502,9 @@ Tensor ggml_moe_a8_vec(Tensor X,  // input
   const int64_t padded = (col + 512 - 1) / 512 * 512;
   const int32_t device_idx = X.get_device_index();
   const DeviceGuard device_guard(device_idx);
+  // moe_vec_q's grid covers every (route, row) and each writes its dot product.
   Tensor Y =
-      torch::stable::new_zeros(W, {tokens * top_k, row}, X.scalar_type());
+      torch::stable::new_empty(W, {tokens * top_k, row}, X.scalar_type());
   cudaStream_t stream = get_current_cuda_stream(device_idx);
   Tensor quant_X =
       torch::stable::new_empty(W, {tokens, padded / 32 * 9}, ScalarType::Int);
@@ -570,9 +627,136 @@ Tensor ggml_moe_a8_vec(Tensor X,  // input
             (scalar_t*)Y.data_ptr(), (int*)topk_ids.data_ptr(), top_k, tokens,
             col, row, quant_X.stride(0), stream);
         break;
+      default:
+        STD_TORCH_CHECK(false, "unsupported ggml quant type");
     }
   });
   return Y;
+}
+
+static gguf_mma::DType mma_dtype(ScalarType t) {
+  switch (t) {
+    case ScalarType::Half:
+      return gguf_mma::DType::F16;
+    case ScalarType::BFloat16:
+      return gguf_mma::DType::BF16;
+    case ScalarType::Float:
+      return gguf_mma::DType::F32;
+    default:
+      STD_TORCH_CHECK(false, "ggml MMA MoE: unsupported activation dtype");
+  }
+}
+
+bool ggml_moe_mma_supported(int64_t type) {
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    return false;
+  }
+  return gguf_mma::supported(static_cast<int>(type), device);
+}
+
+int64_t ggml_moe_mma_max_tokens() {
+  int device = 0;
+  STD_TORCH_CHECK(cudaGetDevice(&device) == cudaSuccess, "no CUDA device");
+  return gguf_mma::moe_route_max_tokens(device);
+}
+
+// topk_ids [tokens, top_k] int32 -> int32 [tokens * top_k + num_experts + 1]:
+// ids_dst (routes grouped by expert) followed by expert_bounds.
+Tensor ggml_moe_mma_route(Tensor topk_ids, int64_t num_experts) {
+  STD_TORCH_CHECK(topk_ids.dim() == 2, "topk_ids must be [tokens, top_k]");
+  STD_TORCH_CHECK(topk_ids.scalar_type() == ScalarType::Int,
+                  "topk_ids must be int32");
+  STD_TORCH_CHECK(topk_ids.is_contiguous(), "topk_ids must be contiguous");
+  const int64_t tokens = topk_ids.sizes()[0];
+  const int64_t top_k = topk_ids.sizes()[1];
+  const int32_t device_idx = topk_ids.get_device_index();
+  const DeviceGuard device_guard(device_idx);
+  STD_TORCH_CHECK(tokens <= gguf_mma::moe_route_max_tokens(device_idx),
+                  "ggml_moe_mma_route: too many tokens for one call");
+  const int64_t routes = tokens * top_k;
+  // Every element is written: ids_dst covers each route exactly once (ids are
+  // clamped into [0, num_experts) by the caller) and every expert writes its
+  // lower bound, the last one also the upper bound.
+  Tensor route = torch::stable::new_empty(
+      topk_ids, {routes + num_experts + 1}, ScalarType::Int);
+  Tensor scratch =
+      torch::stable::new_empty(topk_ids, {std::max<int64_t>(routes, 1)}, ScalarType::Int);
+  cudaStream_t stream = get_current_cuda_stream(device_idx);
+  int32_t* base = (int32_t*)route.data_ptr();
+  gguf_mma::moe_route((const int32_t*)topk_ids.data_ptr(), base, base + routes,
+                      (int32_t*)scratch.data_ptr(), static_cast<int>(num_experts),
+                      static_cast<int>(tokens), static_cast<int>(top_k), stream);
+  return route;
+}
+
+// Y[routes, N] fp32 = X[route / x_div] @ dequant(W[expert(route)])^T, with
+// x_div = top_k when X has one row per token, 1 when it has one per route.
+Tensor ggml_moe_mma(Tensor X, Tensor W, Tensor route, int64_t type,
+                    int64_t top_k, int64_t mmq_x) {
+  STD_TORCH_CHECK(X.dim() == 2 && W.dim() == 3, "ggml_moe_mma: bad ranks");
+  STD_TORCH_CHECK(W.is_contiguous(), "expert weights must be contiguous");
+  STD_TORCH_CHECK(X.stride(1) == 1, "activations must be row-contiguous");
+  const int64_t n_experts = W.sizes()[0];
+  const int64_t N = W.sizes()[1];
+  const int64_t K = X.sizes()[1];
+  const int64_t routes = route.numel() - n_experts - 1;
+  STD_TORCH_CHECK(routes >= 0 && routes % top_k == 0,
+                  "route does not match the expert count");
+  const int64_t tokens = routes / top_k;
+  int x_div;
+  if (X.sizes()[0] == routes) {
+    x_div = 1;
+  } else {
+    STD_TORCH_CHECK(X.sizes()[0] == tokens,
+                    "X must have one row per token or one per route");
+    x_div = static_cast<int>(top_k);
+  }
+  const int32_t device_idx = X.get_device_index();
+  const DeviceGuard device_guard(device_idx);
+  STD_TORCH_CHECK(gguf_mma::supported(static_cast<int>(type), device_idx),
+                  "ggml_moe_mma: unsupported quant type for the MMA kernels");
+  cudaStream_t stream = get_current_cuda_stream(device_idx);
+  // Every row is written: each route belongs to exactly one expert slice.
+  Tensor Y = torch::stable::new_empty(W, {routes, N}, ScalarType::Float);
+  if (routes == 0) {
+    return Y;
+  }
+  const int64_t q8_bytes = static_cast<int64_t>(
+      gguf_mma::quantized_activation_bytes(routes, K, device_idx));
+  Tensor q8 = torch::stable::new_empty(W, {q8_bytes}, ScalarType::Byte);
+  const int32_t* ids_dst = (const int32_t*)route.data_ptr();
+  gguf_mma::launch_moe(W.data_ptr(), static_cast<int>(type), X.data_ptr(),
+                       mma_dtype(X.scalar_type()), X.stride(0), x_div, ids_dst,
+                       ids_dst + routes, (float*)Y.data_ptr(), q8.data_ptr(),
+                       n_experts, routes, tokens, N, K,
+                       static_cast<int>(mmq_x), stream);
+  return Y;
+}
+
+// out[t] = sum_k topk_weights[t, k] * Y[t * top_k + k], in `dtype`.
+Tensor ggml_moe_weighted_sum(Tensor Y, Tensor topk_weights, ScalarType dtype) {
+  STD_TORCH_CHECK(Y.scalar_type() == ScalarType::Float && Y.is_contiguous(),
+                  "Y must be contiguous fp32");
+  STD_TORCH_CHECK(topk_weights.scalar_type() == ScalarType::Float &&
+                      topk_weights.is_contiguous() && topk_weights.dim() == 2,
+                  "topk_weights must be contiguous fp32 [tokens, top_k]");
+  const int64_t tokens = topk_weights.sizes()[0];
+  const int64_t top_k = topk_weights.sizes()[1];
+  const int64_t H = Y.sizes()[1];
+  STD_TORCH_CHECK(Y.sizes()[0] == tokens * top_k, "Y rows != tokens * top_k");
+  STD_TORCH_CHECK(H % 4 == 0, "hidden size must be a multiple of 4");
+  const int32_t device_idx = Y.get_device_index();
+  const DeviceGuard device_guard(device_idx);
+  Tensor out = torch::stable::new_empty(Y, {tokens, H}, dtype);
+  if (tokens == 0) {
+    return out;
+  }
+  gguf_mma::moe_weighted_sum((const float*)Y.data_ptr(),
+                             (const float*)topk_weights.data_ptr(),
+                             out.data_ptr(), mma_dtype(dtype), tokens, top_k, H,
+                             get_current_cuda_stream(device_idx));
+  return out;
 }
 
 int64_t ggml_moe_get_block_size(int64_t type) {

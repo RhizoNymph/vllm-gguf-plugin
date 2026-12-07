@@ -175,6 +175,43 @@ if (
         return torch.empty((X.size(0) * top_k, row), dtype=X.dtype, device=W.device)
 
 
+if (
+    _CUDA_AVAILABLE
+    and hasattr(torch.ops, "_C_gguf")
+    and hasattr(torch.ops._C_gguf, "ggml_moe_mma")
+):
+
+    @register_fake("_C_gguf::ggml_moe_mma_route")
+    def _ggml_moe_mma_route_fake(
+        topk_ids: torch.Tensor, num_experts: int
+    ) -> torch.Tensor:
+        return torch.empty(
+            (topk_ids.numel() + num_experts + 1,),
+            dtype=torch.int32,
+            device=topk_ids.device,
+        )
+
+    @register_fake("_C_gguf::ggml_moe_mma")
+    def _ggml_moe_mma_fake(
+        X: torch.Tensor,
+        W: torch.Tensor,
+        route: torch.Tensor,
+        quant_type: int,
+        top_k: int,
+        mmq_x: int = 0,
+    ) -> torch.Tensor:
+        routes = route.numel() - W.shape[0] - 1
+        return torch.empty((routes, W.shape[1]), dtype=torch.float32, device=W.device)
+
+    @register_fake("_C_gguf::ggml_moe_weighted_sum")
+    def _ggml_moe_weighted_sum_fake(
+        Y: torch.Tensor, topk_weights: torch.Tensor, dtype: torch.dtype
+    ) -> torch.Tensor:
+        return torch.empty(
+            (topk_weights.shape[0], Y.shape[1]), dtype=dtype, device=Y.device
+        )
+
+
 # --- Public API ---
 
 
@@ -274,6 +311,47 @@ def ggml_moe_a8_vec(
         top_k,
         tokens,
     )
+
+
+def ggml_moe_mma_available(quant_type: int) -> bool:
+    """Whether the tensor-core (llama.cpp MMA MMQ) MoE kernels serve this type
+    on the current device."""
+    return _cuda_kernel_available("ggml_moe_mma") and bool(
+        torch.ops._C_gguf.ggml_moe_mma_supported(int(quant_type))
+    )
+
+
+def ggml_moe_mma_max_tokens() -> int:
+    """Most tokens one ggml_moe_mma_route call accepts on the current device."""
+    return int(torch.ops._C_gguf.ggml_moe_mma_max_tokens())
+
+
+def ggml_moe_mma_route(topk_ids: torch.Tensor, num_experts: int) -> torch.Tensor:
+    """int32 [tokens * top_k] routes grouped by expert, then [num_experts + 1]
+    expert bounds (llama.cpp ``mm_ids_helper`` layout)."""
+    return torch.ops._C_gguf.ggml_moe_mma_route(topk_ids, num_experts)
+
+
+def ggml_moe_mma(
+    X: torch.Tensor,
+    W: torch.Tensor,
+    route: torch.Tensor,
+    quant_type: int,
+    top_k: int,
+    mmq_x: int = 0,
+) -> torch.Tensor:
+    """fp32 ``[tokens * top_k, W.shape[1]]``: each route's activation row (X has
+    one row per token or one per route) times its expert's weights. ``mmq_x``
+    overrides the kernel's tile width (routes per tile); 0 lets it choose."""
+    return torch.ops._C_gguf.ggml_moe_mma(X, W, route, quant_type, top_k, mmq_x)
+
+
+def ggml_moe_weighted_sum(
+    Y: torch.Tensor, topk_weights: torch.Tensor, dtype: torch.dtype
+) -> torch.Tensor:
+    """``[tokens, H]`` in ``dtype``: per-token sum of fp32 route rows of ``Y``
+    weighted by ``topk_weights``."""
+    return torch.ops._C_gguf.ggml_moe_weighted_sum(Y, topk_weights, dtype)
 
 
 def ggml_moe_get_block_size(quant_type: int) -> int:

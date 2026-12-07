@@ -1,4 +1,5 @@
-// Activation quantization for the MMA MMQ path, templated on the input dtype.
+// Activation quantization for the MMA MMQ path, templated on the input dtype,
+// with an optional row gather (MoE) and sums taken over the quantized values.
 //
 // Derived from llamacpp/quantize.cu `quantize_mmq_q8_1` (see
 // llamacpp/LLAMA_CPP_VERSION.txt). Upstream's version takes `const float *` and
@@ -56,11 +57,15 @@ __device__ __forceinline__ float4 load4<__nv_bfloat16>(const __nv_bfloat16 * p) 
     return make_float4(a.x, a.y, b.x, b.y);
 }
 
-// Body follows llamacpp/quantize.cu; only the operand load differs. `ids` and
-// the channel/sample dimensions are dropped -- this path is 2-D and non-MoE.
+// Body follows llamacpp/quantize.cu; only the operand load and the row lookup
+// differ. The channel/sample dimensions are dropped. Output column j reads
+// source row `ids[j] / ids_div` when `ids` is set (the MoE gather: ids_dst from
+// mm_ids_helper, divided by top_k when every route of a token shares one
+// activation row), else row j.
 template <mmq_q8_1_ds_layout ds_layout, typename src_t>
 __global__ void quantize_mmq_q8_1_typed(
-        const src_t * __restrict__ x, void * __restrict__ vy,
+        const src_t * __restrict__ x, const int32_t * __restrict__ ids, const int ids_div,
+        void * __restrict__ vy,
         const int64_t ne00, const int64_t s01, const int64_t ne0, const int ne1) {
 
     constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
@@ -71,7 +76,7 @@ __global__ void quantize_mmq_q8_1_typed(
         return;
     }
 
-    const int64_t i01 = blockIdx.x;
+    const int64_t i01 = ids ? ids[blockIdx.x] / ids_div : blockIdx.x;
 
     block_q8_1_mmq * y = (block_q8_1_mmq *) vy;
 
@@ -90,21 +95,31 @@ __global__ void quantize_mmq_q8_1_typed(
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
     }
 
-    float sum;
-    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-        sum = xi.x + xi.y + xi.z + xi.w;
-#pragma unroll
-        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
-            sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
-        }
-    }
-
     const float d_inv = 127.0f / amax;
     char4 q;
     q.x = roundf(xi.x*d_inv);
     q.y = roundf(xi.y*d_inv);
     q.z = roundf(xi.z*d_inv);
     q.w = roundf(xi.w*d_inv);
+
+    // The sum feeds the weight-minimum term of the K-quants with mins (Q4_K,
+    // Q5_K, ...): dmin * m * sum(x). Upstream sums the unquantized floats; we
+    // sum the quantized values instead, so the min term sees the same
+    // activations as the q4*q8 term. With the float sum the activation
+    // rounding errors no longer cancel between the two terms (the q4 part is
+    // all-positive, the min removes its offset): measured on Qwen4-35B-A3B
+    // Q4_K/Q5_K experts this cut the GEMM's relative error from 1.2-1.6% to the
+    // 0.56% of the mmvq kernels, which also sum quantized values. Q6_K/Q8_0
+    // (layout D4) carry no sum and are unaffected.
+    float sum;
+    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+        int isum = (int) q.x + (int) q.y + (int) q.z + (int) q.w;
+#pragma unroll
+        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
+            isum += __shfl_xor_sync(0xFFFFFFFF, isum, offset, WARP_SIZE);
+        }
+        sum = (float) isum * (amax / 127.0f);
+    }
 
     char4 * yqs4 = (char4 *) y[ib].qs;
     yqs4[iqs/4] = q;
@@ -134,7 +149,8 @@ __global__ void quantize_mmq_q8_1_typed(
 }
 
 template <typename src_t>
-void launch_typed(const src_t * x, void * vy, ggml_type type_src0, int64_t K,
+void launch_typed(const src_t * x, const int32_t * ids, int ids_div, int64_t s01,
+                  void * vy, ggml_type type_src0, int64_t K,
                   int64_t k_padded, int64_t M, cudaStream_t stream) {
     GGML_ASSERT(K % 4 == 0);
     GGML_ASSERT(k_padded % (4*QK8_1) == 0);
@@ -147,15 +163,15 @@ void launch_typed(const src_t * x, void * vy, ggml_type type_src0, int64_t K,
     switch (mmq_get_q8_1_ds_layout(type_src0)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
             quantize_mmq_q8_1_typed<MMQ_Q8_1_DS_LAYOUT_D4, src_t>
-                <<<num_blocks, block_size, 0, stream>>>(x, vy, K, K, k_padded, M);
+                <<<num_blocks, block_size, 0, stream>>>(x, ids, ids_div, vy, K, s01, k_padded, M);
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
             quantize_mmq_q8_1_typed<MMQ_Q8_1_DS_LAYOUT_DS4, src_t>
-                <<<num_blocks, block_size, 0, stream>>>(x, vy, K, K, k_padded, M);
+                <<<num_blocks, block_size, 0, stream>>>(x, ids, ids_div, vy, K, s01, k_padded, M);
             break;
         case MMQ_Q8_1_DS_LAYOUT_D2S6:
             quantize_mmq_q8_1_typed<MMQ_Q8_1_DS_LAYOUT_D2S6, src_t>
-                <<<num_blocks, block_size, 0, stream>>>(x, vy, K, K, k_padded, M);
+                <<<num_blocks, block_size, 0, stream>>>(x, ids, ids_div, vy, K, s01, k_padded, M);
             break;
         default:
             GGML_ABORT("unsupported q8_1 ds layout");
@@ -167,18 +183,27 @@ void launch_typed(const src_t * x, void * vy, ggml_type type_src0, int64_t K,
 
 void quantize_activations(const void * x, DType dtype, void * q8, int ggml_type_id,
                           int64_t M, int64_t K, cudaStream_t stream) {
+    quantize_activations_gather(x, dtype, K, nullptr, 1, q8, ggml_type_id, M, K, stream);
+}
+
+void quantize_activations_gather(const void * x, DType dtype, int64_t row_stride,
+                                 const int32_t * ids, int ids_div, void * q8,
+                                 int ggml_type_id, int64_t M, int64_t K,
+                                 cudaStream_t stream) {
     const ggml_type type = (ggml_type) ggml_type_id;
     const int64_t k_padded = GGML_PAD(K, MATRIX_ROW_PADDING);
     switch (dtype) {
         case DType::F32:
-            launch_typed<float>((const float *) x, q8, type, K, k_padded, M, stream);
+            launch_typed<float>((const float *) x, ids, ids_div, row_stride, q8, type, K,
+                                k_padded, M, stream);
             break;
         case DType::F16:
-            launch_typed<__half>((const __half *) x, q8, type, K, k_padded, M, stream);
+            launch_typed<__half>((const __half *) x, ids, ids_div, row_stride, q8, type, K,
+                                 k_padded, M, stream);
             break;
         case DType::BF16:
-            launch_typed<__nv_bfloat16>((const __nv_bfloat16 *) x, q8, type, K,
-                                        k_padded, M, stream);
+            launch_typed<__nv_bfloat16>((const __nv_bfloat16 *) x, ids, ids_div, row_stride,
+                                        q8, type, K, k_padded, M, stream);
             break;
     }
 }

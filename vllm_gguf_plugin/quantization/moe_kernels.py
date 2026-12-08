@@ -7,7 +7,8 @@ kernel             reads of an expert's packed weights per forward call
 =================  ==========================================================
 VEC                one per routed (token, slot): ggml ``moe_a8_vec``
 MMQ                one per block of tokens routed to it: ggml ``moe_a8``
-                   (standard and K quants; CUDA MMQ or the Triton kernels)
+                   (standard and K quants; CUDA MMQ or the Triton kernels;
+                   NVFP4 on its Triton kernel)
 MMA                one per tile of up to 128 routes: llama.cpp's tensor-core
                    MMQ with expert ids (``ggml_moe_mma``; standard, K and
                    i-quants on sm_75+)
@@ -36,7 +37,13 @@ from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
 
 from .. import ops
 from .moe_grouped import dequant_grouped_moe
-from .utils import IMATRIX_QUANT_TYPES, MMQ_QUANT_TYPES, MMVQ_QUANT_TYPES, logger
+from .utils import (
+    FP4_QUANT_TYPES,
+    IMATRIX_QUANT_TYPES,
+    MMQ_QUANT_TYPES,
+    MMVQ_QUANT_TYPES,
+    logger,
+)
 
 #: Host-resident experts use the grouped path once ``tokens * top_k`` reaches
 #: this many routes per expert (the vec kernel then moves at least as many
@@ -75,10 +82,20 @@ MMA_MIN_ROUTES_PER_EXPERT_IQ = 1.4
 #: at 128, 4.17 / 4.20 at 192; layer 20 (IQ3_XXS/IQ4_NL) 2.89 / 3.53 at 128,
 #: 4.32 / 4.02 at 192.
 MMA_MIN_ROUTES_PER_EXPERT_IQ_GROUPED = 3.0
+#: NVFP4 experts: the vec kernel stays ahead to ~2.4 routes per expert.
+#: Inkling 2 Mini layer 8 (NVFP4 gate_up [2304x2304] / down [2304x1152], 128
+#: experts, top-8, with expert scales; us per layer call, CUDA graph replay):
+#: 8 tokens vec 423 / mma 977, 16 836 / 1449, 32 1675 / 1854, 40 2090 / 1954,
+#: 64 3360 / 2105.
+MMA_MIN_ROUTES_PER_EXPERT_FP4 = 2.4
 #: Expert types the grouped vec kernel serves; VLLM_GGUF_MOE_VEC_GROUPED=0
 #: turns it off (read once by the extension, so read here once too).
 GROUPED_VEC_TYPES = frozenset({18, 20, 22})  # IQ3_XXS, IQ4_NL, IQ2_S
 GROUPED_VEC_ENABLED = os.environ.get("VLLM_GGUF_MOE_VEC_GROUPED", "1") != "0"
+#: The vec path's elementwise epilogue (scale, SiLU/SiTU, router weighting,
+#: top-k sum) as two fused launches; VLLM_GGUF_MOE_VEC_FUSED=0 restores the
+#: unfused torch ops.
+FUSED_VEC_EPILOGUE = os.environ.get("VLLM_GGUF_MOE_VEC_FUSED", "1") != "0"
 
 
 def grouped_vec_available(w13_type: int, w2_type: int) -> bool:
@@ -134,6 +151,8 @@ def select_moe_kernel(
             return GGUFMoEKernel.DEQUANT_GROUPED
         if grouped_vec:
             mma_min = MMA_MIN_ROUTES_PER_EXPERT_IQ_GROUPED
+        elif types & {int(t) for t in FP4_QUANT_TYPES}:
+            mma_min = MMA_MIN_ROUTES_PER_EXPERT_FP4
         elif types & {int(t) for t in IMATRIX_QUANT_TYPES}:
             mma_min = MMA_MIN_ROUTES_PER_EXPERT_IQ
         else:
@@ -141,6 +160,10 @@ def select_moe_kernel(
         if routes_per_expert >= mma_min:
             return GGUFMoEKernel.MMA
         return GGUFMoEKernel.VEC
+    if types <= {int(t) for t in FP4_QUANT_TYPES} and num_tokens > MMQ_MIN_TOKENS:
+        # NVFP4 has no CUDA MMQ / MMA kernel: ggml_moe_a8 runs its Triton
+        # grouped kernel (and ggml_moe_get_block_size returns its BLOCK_M).
+        return GGUFMoEKernel.MMQ
     if types <= {int(t) for t in MMQ_QUANT_TYPES} and num_tokens > MMQ_MIN_TOKENS:
         if (
             max_weight_bytes > MMQ_MAX_WEIGHT_BYTES
@@ -195,6 +218,21 @@ def make_activation(
         activation_enum == MoEActivation.SILU and clamp_limit is None
     )
     return act
+
+
+def _scaled_rows(act, row_scale: torch.Tensor):
+    """*act* applied after scaling each gate/up row by ``row_scale``.
+
+    Every kernel path hands the activation one row per route in
+    (token, slot) order (``[tokens * top_k, W]``), which is the order of
+    ``topk_ids.reshape(-1)``.
+    """
+
+    def scaled(inp: torch.Tensor) -> torch.Tensor:
+        return act(inp.mul_(row_scale.to(inp.dtype)[:, None]))
+
+    scaled.fused_silu_and_mul = False
+    return scaled
 
 
 def _reduce_slots(
@@ -344,6 +382,45 @@ def _vec(x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act):
     return _reduce_slots(out, topk_weights, num_tokens, top_k)
 
 
+#: Activations the fused vec epilogue implements (moe_epilogue.gated_act_rows).
+_FUSED_VEC_ACTS = {"silu": 0, "situ": 1}
+
+
+def _fused_vec_activation(
+    activation: str,
+    clamp_limit: float | None,
+    swiglu_alpha: float | None,
+    swiglu_beta: float | None,
+) -> int | None:
+    """The fused epilogue's activation kind, or None when it does not apply."""
+    if clamp_limit is not None or swiglu_alpha is not None or swiglu_beta is not None:
+        return None
+    return _FUSED_VEC_ACTS.get(activation)
+
+
+def _vec_fused(
+    x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act_kind,
+    situ_beta, situ_linear_beta, w13_scale, w2_scale,
+):
+    """The vec path with its elementwise work in two fused launches
+    (``triton/moe_epilogue.py``): no padded-slot masking, no separate scale
+    gathers, activation, router weighting or top-k sum. Padded slots (expert
+    id < 0) give zero rows in ``moe_vec_q`` and are skipped by the sum; the
+    grouped vec kernel (some i-quants) needs valid ids, so they are clamped
+    for it."""
+    from ..triton.moe_epilogue import gated_act_rows, weighted_route_sum
+
+    num_tokens = x.shape[0]
+    top_k = topk_ids.shape[1]
+    ids = topk_ids
+    if GROUPED_VEC_ENABLED and {int(w13_type), int(w2_type)} & GROUPED_VEC_TYPES:
+        ids = topk_ids.clamp_min(0)
+    gate_up = ops.ggml_moe_a8_vec(x, w13, ids, top_k, w13_type, w13.shape[1], num_tokens)
+    h = gated_act_rows(gate_up, topk_ids, w13_scale, act_kind, situ_beta or 1.0, situ_linear_beta)
+    y = ops.ggml_moe_a8_vec(h, w2, ids, 1, w2_type, w2.shape[1], num_tokens * top_k)
+    return weighted_route_sum(y, topk_weights, topk_ids, w2_scale)
+
+
 def _naive(x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act):
     from . import fused_mul_mat_gguf as fused_mul_mat_gguf_op
 
@@ -386,12 +463,36 @@ def run_gguf_moe(
     w13_host_resident: bool = False,
     w2_host_resident: bool = False,
     chunk_experts: int | None = None,
+    w13_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run one GGUF MoE forward with the given kernel path."""
+    """Run one GGUF MoE forward with the given kernel path.
+
+    ``w13_scale`` / ``w2_scale`` (``[E]`` fp32, optional) multiply each
+    expert's GEMM output, as ggml applies an NVFP4 tensor's ``.scale``: the
+    gate/up rows before the activation, the down rows (through the routing
+    weight) before the top-k sum.
+    """
+    act_kind = _fused_vec_activation(activation, clamp_limit, swiglu_alpha, swiglu_beta)
+    if (
+        kernel == GGUFMoEKernel.VEC
+        and FUSED_VEC_EPILOGUE
+        and x.is_cuda
+        and act_kind is not None
+        and topk_ids.dtype == torch.int32
+    ):
+        return _vec_fused(
+            x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act_kind,
+            situ_beta, situ_linear_beta, w13_scale, w2_scale,
+        )
     act = make_activation(
         activation, clamp_limit, swiglu_alpha, swiglu_beta, situ_beta, situ_linear_beta
     )
     topk_weights, topk_ids = mask_padded_slots(topk_weights, topk_ids)
+    if w2_scale is not None:
+        topk_weights = topk_weights * w2_scale[topk_ids.long()].to(topk_weights.dtype)
+    if w13_scale is not None:
+        act = _scaled_rows(act, w13_scale[topk_ids.reshape(-1).long()])
     args = (x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act)
     match kernel:
         case GGUFMoEKernel.VEC:

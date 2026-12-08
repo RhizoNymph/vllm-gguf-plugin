@@ -25,6 +25,19 @@ static __global__ void moe_vec_q(const void* __restrict__ vx,
   if (row0 >= nrows) {
     return;
   }
+  // Padded token slots carry expert id -1 (vLLM's MoE padding mask): their
+  // rows are written as zeros instead of reading W[-1].
+  if (expert < 0) {
+    if (threadIdx.x == 0) {
+#pragma unroll
+      for (int r = 0; r < rows; ++r) {
+        if (rows == 1 || row0 + r < nrows) {
+          dst[blockIdx.z * nrows + row0 + r] = 0;
+        }
+      }
+    }
+    return;
+  }
 
   const int blocks_per_row = ncols / qk;
   const int blocks_per_warp = vdr * WARP_SIZE / qi;
@@ -630,4 +643,133 @@ static void moe_vec_iq3_s_q8_1_cuda(const void* vx, const void* vy,
                                     cudaStream_t stream) {
   moe_vec_launch<scalar_t, QK_K, QI3_XS, block_iq3_s, 1, vec_dot_iq3_s_q8_1>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
+}
+
+// NVFP4 experts: one lane per 16-value sub-block (8 bytes of E2M1 codes, one
+// UE4M3 scale), with the (row, block, sub-block) tasks of `rows` rows laid out
+// over the warp's lanes so every iteration is full; the generic moe_vec_q puts
+// two lanes on a 64-value block and runs a partial last iteration on rows of
+// 36 (Inkling 2 Mini gate_up) or 18 (down) blocks. The E2M1 table lives in
+// immediates and the scale decode is built from bits. Same products and the
+// same q8_1 activations as vec_dot_nvfp4_q8_1, summed in another order.
+// RTX 3090, Inkling 2 Mini layer 8 (CUDA graph replay, us per call, top-8 of
+// 128, generic / this): gate_up [2304x2304] n1 34.8 / 31.6, n8 255 / 240;
+// down [2304x1152] n1 24.9 / 21.1, n8 170 / 132.
+static __device__ __forceinline__ float nvfp4_ue4m3_half_bits(const uint32_t x) {
+  // == nvfp4_ue4m3_to_fp32_half: 0x00 and 0x7F -> 0, 0xFF -> 240, bit 7 ignored.
+  const uint32_t e = (x >> 3) & 0xF, m = x & 7;
+  const float v = e ? __uint_as_float(((e + 119) << 23) | (m << 20)) : (float)m * 0x1p-10f;
+  return x == 0x7F ? 0.0f : v;
+}
+
+// 8 four-bit E2M1 codes -> 2 * value as int8: .x at the low nibbles, .y at the
+// high ones (get_int2_from_table_16 with kvalues_mxfp4 as immediates).
+static __device__ __forceinline__ int2 nvfp4_e2m1x8(const uint32_t q4) {
+  constexpr uint32_t t0 = 0x03020100u, t1 = 0x0C080604u, t2 = 0xFDFEFF00u, t3 = 0xF4F8FAFCu;
+  const uint32_t sel = 0x32103210u | ((q4 & 0x88888888u) >> 1);
+  uint32_t tmp[2];
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const uint32_t sh = 16 * i;
+    const uint32_t lo = __byte_perm(t0, t1, q4 >> sh);
+    const uint32_t hi = __byte_perm(t2, t3, q4 >> sh);
+    tmp[i] = __byte_perm(lo, hi, sel >> sh);
+  }
+  return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
+}
+
+template <typename scalar_t, int rows, int nwarps>
+static __global__ void __launch_bounds__(32 * nwarps)
+    moe_vec_nvfp4(const void* __restrict__ vx, const void* __restrict__ vy,
+                  scalar_t* __restrict__ dst, const int* __restrict__ topk_ids,
+                  const int topk, const int ncols, const int nrows,
+                  const int token_stride) {
+  const int row0 = (blockIdx.x * nwarps + threadIdx.y) * rows;
+  if (row0 >= nrows) {
+    return;
+  }
+  const int z = blockIdx.z;
+  const int expert = topk_ids[z];
+  const int lane = threadIdx.x;
+  const int nr = min(rows, nrows - row0);
+  if (expert < 0) {  // padded slot: zero rows, never read W[-1]
+    if (lane < nr) {
+      dst[(size_t)z * nrows + row0 + lane] = scalar_t(0.0f);
+    }
+    return;
+  }
+  const int token = z / topk;
+  const int bpr = ncols / QK_NVFP4;
+  const int tpr = bpr * (QK_NVFP4 / QK_NVFP4_SUB);
+  const int ntasks = nr * tpr;
+  const char* xbase = (const char*)vx +
+                      ((size_t)expert * nrows + row0) * bpr * sizeof(block_nvfp4);
+  const block_q8_1* y =
+      (const block_q8_1*)((const int*)vy + (size_t)token * token_stride);
+  float acc[rows];
+#pragma unroll
+  for (int r = 0; r < rows; ++r) {
+    acc[r] = 0.0f;
+  }
+  for (int t = lane; t < ntasks; t += WARP_SIZE) {
+    const int r = t / tpr;
+    const int rem = t - r * tpr;
+    const int blk = rem >> 2, sub = rem & 3;
+    const char* b = xbase + ((size_t)r * bpr + blk) * sizeof(block_nvfp4);
+    const uint32_t q0 = *(const uint32_t*)(b + 4 + 8 * sub);
+    const uint32_t q1 = *(const uint32_t*)(b + 8 + 8 * sub);
+    const uint32_t dcode = (uint32_t)(uint8_t)b[sub];
+    const int2 v0 = nvfp4_e2m1x8(q0), v1 = nvfp4_e2m1x8(q1);
+    const int sb = blk * 4 + sub;  // 16-value sub-block index along the row
+    const block_q8_1* yb = y + (sb >> 1);
+    const int* yq = (const int*)yb->qs + ((sb & 1) << 2);
+    int sumi = __dp4a(v0.x, yq[0], 0);
+    sumi = __dp4a(v1.x, yq[1], sumi);
+    sumi = __dp4a(v0.y, yq[2], sumi);
+    sumi = __dp4a(v1.y, yq[3], sumi);
+    const float v = nvfp4_ue4m3_half_bits(dcode) * __low2float(yb->ds) * (float)sumi;
+#pragma unroll
+    for (int rr = 0; rr < rows; ++rr) {
+      acc[rr] += (rr == r) ? v : 0.0f;
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < rows; ++r) {
+#pragma unroll
+    for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+      acc[r] += VLLM_SHFL_XOR_SYNC(acc[r], mask);
+    }
+  }
+  if (lane == 0) {
+#pragma unroll
+    for (int r = 0; r < rows; ++r) {
+      if (r < nr) {
+        dst[(size_t)z * nrows + row0 + r] = scalar_t(acc[r]);
+      }
+    }
+  }
+}
+
+template <typename scalar_t>
+static void moe_vec_nvfp4_q8_1_cuda(const void* vx, const void* vy,
+                                    scalar_t* dst, const int* topk_ids,
+                                    const int top_k, const int tokens,
+                                    const int ncols, const int nrows,
+                                    const int token_stride,
+                                    cudaStream_t stream) {
+  // Rows per warp: 2 when two rows' sub-blocks fill whole warp iterations
+  // (Inkling gate_up: 144 sub-blocks per row), else 4 (down: 72).
+  constexpr int nwarps = 4;
+  const int tpr = ncols / QK_NVFP4_SUB;
+  const int rows = (2 * tpr) % WARP_SIZE == 0 ? 2 : 4;
+  const dim3 block_nums((nrows + rows * nwarps - 1) / (rows * nwarps), 1,
+                        tokens * top_k);
+  const dim3 block_dims(WARP_SIZE, nwarps, 1);
+  if (rows == 2) {
+    moe_vec_nvfp4<scalar_t, 2, nwarps><<<block_nums, block_dims, 0, stream>>>(
+        vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+  } else {
+    moe_vec_nvfp4<scalar_t, 4, nwarps><<<block_nums, block_dims, 0, stream>>>(
+        vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+  }
 }

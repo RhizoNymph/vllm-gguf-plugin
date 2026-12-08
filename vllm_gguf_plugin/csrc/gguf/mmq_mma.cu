@@ -47,6 +47,7 @@ constexpr ggml_type kSupported[] = {
 constexpr ggml_type kSupportedMoeOnly[] = {
     GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS,
     GGML_TYPE_IQ3_S,   GGML_TYPE_IQ1_S,  GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS,
+    GGML_TYPE_NVFP4,
 };
 
 template <typename dst_t>
@@ -209,6 +210,7 @@ void dispatch_type_moe(ggml_backend_cuda_context & ctx, const mmq_args & args,
         case GGML_TYPE_IQ1_S: mul_mat_q_moe_case<GGML_TYPE_IQ1_S>(ctx, args, mmq_x_target, stream); break;
         case GGML_TYPE_IQ4_NL: mul_mat_q_moe_case<GGML_TYPE_IQ4_NL>(ctx, args, mmq_x_target, stream); break;
         case GGML_TYPE_IQ4_XS: mul_mat_q_moe_case<GGML_TYPE_IQ4_XS>(ctx, args, mmq_x_target, stream); break;
+        case GGML_TYPE_NVFP4: mul_mat_q_moe_case<GGML_TYPE_NVFP4>(ctx, args, mmq_x_target, stream); break;
         default: GGML_ABORT("unsupported ggml type for MMA MMQ: %d", (int) args.type_x);
     }
 }

@@ -125,6 +125,289 @@ static void moe_vec_launch(const void* vx, const void* vy, scalar_t* dst,
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Grouped MoE vec for the i-quants (IQ2_S, IQ3_XXS, IQ4_NL).
+//
+// moe_vec_q gives every (route, row) pair its own dot product, so a decode batch whose tokens share experts (MTP
+// verification: consecutive tokens of one sequence share about a third of their routes) decodes the same quant
+// blocks once per route, and on sm_86 these kernels are bound by the decode work (grid lookups, sign handling),
+// not by DRAM. Here a block owns one (row group, distinct expert): the first route slot of an expert finds the
+// other routes to it in-kernel (warp ballots over topk_ids, so the launch stays CUDA-graph safe) and each later
+// slot exits; every weight sub-block is decoded once into registers and dotted with each routed activation row.
+// The decoders also replace __vsub4/__vcmpeq4 sign handling (emulated on sm_86) with a carry-free integer form,
+// and IQ4_NL looks its 16-entry table up with __byte_perm instead of byte loads.
+//
+// Lanes split into H groups; group g handles rows g, g + H, ... of the warp's rows, so short rows (IQ4_NL: 640
+// columns = 20 blocks of 32) still keep every lane busy. Sums run in a different order than moe_vec_q (results
+// differ by float rounding, not bit-identical).
+
+// Negates the int8 lanes of `g` selected by the low 4 bits of `s`. Grid bytes are positive, so ~v + 1 never
+// carries out of its byte and a plain 32-bit add does the per-byte subtraction.
+static __device__ __forceinline__ int moe_vec_apply_signs4(const uint32_t g, const uint32_t s) {
+  const uint32_t b = ((s & 0xf) * 0x00204081u) & 0x01010101u;
+  return (int)((g ^ (b * 0xffu)) + b);
+}
+
+// Same for a 0x00 / 0xff byte mask `m` (ksigns64 halves).
+static __device__ __forceinline__ int moe_vec_apply_mask4(const uint32_t g, const uint32_t m) {
+  return (int)((g ^ m) + (m & 0x01010101u));
+}
+
+// kvalues_iq4nl lookup of the 8 nibbles of `q4` (llama.cpp's get_int_from_table_16): .x low nibbles, .y high.
+static __device__ __forceinline__ int2 moe_vec_iq4nl_lookup(const uint32_t q4) {
+  constexpr uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;
+  uint32_t tmp[2];
+  const uint32_t sel = 0x32103210u | ((q4 & 0x88888888u) >> 1);
+#pragma unroll
+  for (uint32_t i = 0; i < 2; ++i) {
+    const uint32_t shift = 16 * i;
+    const uint32_t lo = __byte_perm(t0, t1, q4 >> shift);
+    const uint32_t hi = __byte_perm(t2, t3, q4 >> shift);
+    tmp[i] = __byte_perm(lo, hi, sel >> shift);
+  }
+  return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
+}
+
+// A thread's share of one quant block (tpb threads per block): load() decodes it, dot() takes one activation
+// block (the q8_1 blocks aligned with the quant block).
+struct MoeVecDecIQ2S {
+  using block_t = block_iq2_s;
+  static constexpr int qk = QK_K, tpb = 8;
+  int w[8];
+  float s1, s2;
+  __device__ __forceinline__ void load(const block_t* b, const int t) {
+    const uint16_t* qs16 = (const uint16_t*)(b->qs + 4 * t);
+    const uint16_t* sg16 = (const uint16_t*)(b->qs + QK_K / 8 + 4 * t);
+    const uint32_t qs4 = qs16[0] | ((uint32_t)qs16[1] << 16);
+    const uint32_t sg4 = sg16[0] | ((uint32_t)sg16[1] << 16);
+    const int qh = b->qh[t];
+    const int sc = b->scales[t];
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const uint64_t g = iq2s_grid[((qs4 >> (8 * l)) & 0xff) | ((qh << (8 - 2 * l)) & 0x300)];
+      const uint32_t sgb = (sg4 >> (8 * l)) & 0xff;
+      w[2 * l + 0] = moe_vec_apply_signs4((uint32_t)g, sgb);
+      w[2 * l + 1] = moe_vec_apply_signs4((uint32_t)(g >> 32), sgb >> 4);
+    }
+    const float d = __half2float(b->d) * 0.25f;
+    s1 = d * (0.5f + (sc & 0xf));
+    s2 = d * (0.5f + (sc >> 4));
+  }
+  __device__ __forceinline__ float dot(const block_q8_1* yb, const int t) const {
+    const block_q8_1* y = yb + t;
+    const int* q = (const int*)y->qs;
+    int a = 0, c = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) a = __dp4a(w[k], q[k], a);
+#pragma unroll
+    for (int k = 4; k < 8; ++k) c = __dp4a(w[k], q[k], c);
+    return __low2float(y->ds) * (s1 * a + s2 * c);
+  }
+};
+
+struct MoeVecDecIQ3XXS {
+  using block_t = block_iq3_xxs;
+  static constexpr int qk = QK_K, tpb = 8;
+  int w[8];
+  float s;
+  __device__ __forceinline__ void load(const block_t* b, const int t) {
+    const uint16_t* q3 = (const uint16_t*)(b->qs + 8 * t);
+    const uint16_t* gas = (const uint16_t*)(b->qs + QK_K / 4) + 2 * t;
+    uint32_t aux32 = gas[0] | ((uint32_t)gas[1] << 16);
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const uint32_t qq = q3[l];
+      const uint64_t sg = ksigns64[aux32 & 127];
+      w[2 * l + 0] = moe_vec_apply_mask4(iq3xxs_grid[qq & 0xff], (uint32_t)sg);
+      w[2 * l + 1] = moe_vec_apply_mask4(iq3xxs_grid[qq >> 8], (uint32_t)(sg >> 32));
+      aux32 >>= 7;
+    }
+    s = __half2float(b->d) * (0.5f + aux32) * 0.5f;
+  }
+  __device__ __forceinline__ float dot(const block_q8_1* yb, const int t) const {
+    const block_q8_1* y = yb + t;
+    const int* q = (const int*)y->qs;
+    int a = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) a = __dp4a(w[k], q[k], a);
+    return __low2float(y->ds) * s * a;
+  }
+};
+
+struct MoeVecDecIQ4NL {
+  using block_t = block_iq4_nl;
+  static constexpr int qk = QK4_NL, tpb = 2;
+  int w[4];
+  float d;
+  __device__ __forceinline__ void load(const block_t* b, const int t) {
+    const uint16_t* q4 = (const uint16_t*)b->qs + 4 * t;
+#pragma unroll
+    for (int l = 0; l < 2; ++l) {
+      const int2 v = moe_vec_iq4nl_lookup(q4[2 * l] | ((uint32_t)q4[2 * l + 1] << 16));
+      w[2 * l + 0] = v.x;
+      w[2 * l + 1] = v.y;
+    }
+    d = __half2float(b->d);
+  }
+  __device__ __forceinline__ float dot(const block_q8_1* yb, const int t) const {
+    const int* q = (const int*)yb->qs + 2 * t;
+    int a = 0;
+    a = __dp4a(w[0], q[0], a);
+    a = __dp4a(w[2], q[1], a);
+    a = __dp4a(w[1], q[4], a);
+    a = __dp4a(w[3], q[5], a);
+    return __low2float(yb->ds) * d * a;
+  }
+};
+
+// Routes one block takes at a time; more routes to one expert (prefill-sized batches) run in further rounds.
+constexpr int MOE_VEC_GROUP_MAXM = 8;
+
+// One warp's `rows` rows of `x` (one expert) against the `m` <= M activation rows of the routes in `list`.
+template <typename scalar_t, typename Dec, int rows, int H, int M>
+static __device__ __forceinline__ void moe_vec_grouped_rows(
+    const typename Dec::block_t* __restrict__ x, const void* __restrict__ vy, scalar_t* __restrict__ dst,
+    const int* list, const int m, const int topk, const int bpr, const int nrows, const int row0,
+    const int token_stride) {
+  constexpr int glanes = WARP_SIZE / H;
+  constexpr int bslots = glanes / Dec::tpb;
+  constexpr int rpg = rows / H;
+  static_assert(rows % H == 0 && glanes % Dec::tpb == 0, "bad grouped moe_vec layout");
+  const int lane = threadIdx.x;
+  const int grp = lane / glanes;
+  const int t = lane % Dec::tpb;
+  const int bslot = (lane % glanes) / Dec::tpb;
+  const block_q8_1* yrow[M];
+#pragma unroll
+  for (int j = 0; j < M; ++j)
+    yrow[j] = (const block_q8_1*)(((const int*)vy) + (size_t)(j < m ? list[j] / topk : 0) * token_stride);
+  float acc[rpg][M];
+#pragma unroll
+  for (int r = 0; r < rpg; ++r)
+#pragma unroll
+    for (int j = 0; j < M; ++j) acc[r][j] = 0.0f;
+  for (int i = bslot; i < bpr; i += bslots) {
+    Dec dec[rpg];
+#pragma unroll
+    for (int r = 0; r < rpg; ++r)
+      dec[r].load(&x[(size_t)min(row0 + grp + r * H, nrows - 1) * bpr + i], t);
+#pragma unroll
+    for (int j = 0; j < M; ++j) {
+      if (j < m) {
+        const block_q8_1* yb = yrow[j] + i * (Dec::qk / QK8_1);
+#pragma unroll
+        for (int r = 0; r < rpg; ++r) acc[r][j] += dec[r].dot(yb, t);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < rpg; ++r)
+#pragma unroll
+    for (int j = 0; j < M; ++j)
+#pragma unroll
+      for (int mask = glanes / 2; mask > 0; mask >>= 1) acc[r][j] += VLLM_SHFL_XOR_SYNC(acc[r][j], mask);
+  if (lane % glanes == 0) {
+#pragma unroll
+    for (int r = 0; r < rpg; ++r) {
+      const int row = row0 + grp + r * H;
+      if (row < nrows) {
+#pragma unroll
+        for (int j = 0; j < M; ++j)
+          if (j < m) dst[(size_t)list[j] * nrows + row] = acc[r][j];
+      }
+    }
+  }
+}
+
+// Grid (row groups, 1, tokens * top_k); block (WARP_SIZE, nwarps). Routes r = token * top_k + k; output row r.
+template <typename scalar_t, typename Dec, int rows, int nwarps, int H>
+static __global__ void __launch_bounds__(WARP_SIZE* nwarps)
+    moe_vec_grouped(const void* __restrict__ vx, const void* __restrict__ vy, scalar_t* __restrict__ dst,
+                    const int* __restrict__ topk_ids, const int topk, const int ncols, const int nrows,
+                    const int token_stride, const int nroutes) {
+  __shared__ int s_list[MOE_VEC_GROUP_MAXM];
+  __shared__ int s_count, s_next, s_skip;
+  const int z = blockIdx.z;
+  const int expert = topk_ids[z];
+  const int lane = threadIdx.x;
+  if (threadIdx.y == 0) {
+    // The first route slot of an expert owns it.
+    bool skip = false;
+    for (int base = 0; base < z && !skip; base += WARP_SIZE) {
+      const int k = base + lane;
+      skip = __ballot_sync(0xffffffffu, k < z && topk_ids[k] == expert) != 0;
+    }
+    if (lane == 0) s_skip = skip;
+  }
+  __syncthreads();
+  if (s_skip) return;
+
+  const int row0 = (blockIdx.x * nwarps + threadIdx.y) * rows;
+  const int bpr = ncols / Dec::qk;
+  const typename Dec::block_t* x = ((const typename Dec::block_t*)vx) + (size_t)expert * nrows * bpr;
+  for (int start = z; start < nroutes;) {
+    if (threadIdx.y == 0) {
+      // Collect the next (up to MAXM) routes to this expert at or after `start`.
+      int count = 0, next = nroutes;
+      for (int base = start; base < nroutes; base += WARP_SIZE) {
+        const int k = base + lane;
+        const unsigned hits = __ballot_sync(0xffffffffu, k < nroutes && topk_ids[k] == expert);
+        const int nh = __popc(hits);
+        const int take = min(nh, MOE_VEC_GROUP_MAXM - count);
+        const int rank = __popc(hits & ((1u << lane) - 1));
+        if (((hits >> lane) & 1u) && rank < take) s_list[count + rank] = k;
+        count += take;
+        if (take < nh) {
+          // The first route not taken starts the next round.
+          unsigned rest = hits;
+          for (int q = 0; q < take; ++q) rest &= rest - 1;
+          next = base + __ffs(rest) - 1;
+          break;
+        }
+      }
+      if (lane == 0) {
+        s_count = count;
+        s_next = next;
+      }
+    }
+    __syncthreads();
+    const int m = s_count;
+    if (row0 < nrows) {
+      if (m == 1)
+        moe_vec_grouped_rows<scalar_t, Dec, rows, H, 1>(x, vy, dst, s_list, 1, topk, bpr, nrows, row0, token_stride);
+      else if (m == 2)
+        moe_vec_grouped_rows<scalar_t, Dec, rows, H, 2>(x, vy, dst, s_list, 2, topk, bpr, nrows, row0, token_stride);
+      else if (m <= 4)
+        moe_vec_grouped_rows<scalar_t, Dec, rows, H, 4>(x, vy, dst, s_list, m, topk, bpr, nrows, row0, token_stride);
+      else
+        moe_vec_grouped_rows<scalar_t, Dec, rows, H, MOE_VEC_GROUP_MAXM>(x, vy, dst, s_list, m, topk, bpr, nrows,
+                                                                         row0, token_stride);
+    }
+    start = s_next;
+    __syncthreads();  // s_list is rewritten next round
+  }
+}
+
+// Grouped path on unless VLLM_GGUF_MOE_VEC_GROUPED=0 (read once per process).
+static bool moe_vec_grouped_enabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("VLLM_GGUF_MOE_VEC_GROUPED");
+    return !(v && v[0] == '0');
+  }();
+  return on;
+}
+
+template <typename scalar_t, typename Dec, int rows, int nwarps, int H>
+static void moe_vec_grouped_launch(const void* vx, const void* vy, scalar_t* dst, const int* topk_ids,
+                                   const int top_k, const int tokens, const int ncols, const int nrows,
+                                   const int token_stride, cudaStream_t stream) {
+  constexpr int rows_per_block = rows * nwarps;
+  const dim3 block_nums((nrows + rows_per_block - 1) / rows_per_block, 1, tokens * top_k);
+  const dim3 block_dims(WARP_SIZE, nwarps, 1);
+  moe_vec_grouped<scalar_t, Dec, rows, nwarps, H><<<block_nums, block_dims, 0, stream>>>(
+      vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride, tokens * top_k);
+}
+
 template <typename scalar_t>
 static void moe_vec_q4_0_q8_1_cuda(const void* vx, const void* vy,
                                    scalar_t* dst, const int* topk_ids,
@@ -264,6 +547,11 @@ static void moe_vec_iq2_s_q8_1_cuda(const void* vx, const void* vy,
                                     const int ncols, const int nrows,
                                     const int token_stride,
                                     cudaStream_t stream) {
+  if (moe_vec_grouped_enabled()) {
+    moe_vec_grouped_launch<scalar_t, MoeVecDecIQ2S, 4, 4, 2>(vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows,
+                                                              token_stride, stream);
+    return;
+  }
   moe_vec_launch<scalar_t, QK_K, QI2_S, block_iq2_s, 1, vec_dot_iq2_s_q8_1>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
@@ -275,6 +563,11 @@ static void moe_vec_iq3_xxs_q8_1_cuda(const void* vx, const void* vy,
                                       const int ncols, const int nrows,
                                       const int token_stride,
                                       cudaStream_t stream) {
+  if (moe_vec_grouped_enabled()) {
+    moe_vec_grouped_launch<scalar_t, MoeVecDecIQ3XXS, 4, 4, 2>(vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows,
+                                                              token_stride, stream);
+    return;
+  }
   moe_vec_launch<scalar_t, QK_K, QI3_XXS, block_iq3_xxs, 1, vec_dot_iq3_xxs_q8_1>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }
@@ -308,6 +601,11 @@ static void moe_vec_iq4_nl_q8_1_cuda(const void* vx, const void* vy,
                                      const int ncols, const int nrows,
                                      const int token_stride,
                                      cudaStream_t stream) {
+  if (moe_vec_grouped_enabled()) {
+    moe_vec_grouped_launch<scalar_t, MoeVecDecIQ4NL, 4, 4, 4>(vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows,
+                                                              token_stride, stream);
+    return;
+  }
   moe_vec_launch<scalar_t, QK4_NL, QI4_NL, block_iq4_nl, VDR_Q4_0_Q8_1_MMVQ, vec_dot_iq4_nl_q8_1>(
       vx, vy, dst, topk_ids, top_k, tokens, ncols, nrows, token_stride, stream);
 }

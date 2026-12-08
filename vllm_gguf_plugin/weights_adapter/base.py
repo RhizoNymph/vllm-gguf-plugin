@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -56,6 +56,16 @@ class BaseGGUFWeightsAdapter(ABC):
         del files
         return False
 
+    @classmethod
+    def config_defaults(cls, config: PretrainedConfig) -> dict[str, Any]:
+        """HF config fields a GGUF serves differently from its checkpoint.
+
+        The GGUF config parser applies them in every process, before vLLM
+        applies ``--hf-overrides``, so an explicit override still wins.
+        """
+        del config
+        return {}
+
     @abstractmethod
     def build_name_map(
         self,
@@ -102,6 +112,14 @@ class BaseGGUFWeightsAdapter(ABC):
         """
         del model_config
         return build_moe_expert_specs(read_gguf_tensor_infos(files.backbone), name_map)
+
+    def dense_tensors_in_quantized_modules(self) -> frozenset[str]:
+        """GGUF names of F32/F16/BF16 tensors served by a GGUF-quantized
+        module (e.g. one dense shard of an otherwise quantized merged
+        linear). They are kept out of the unquantized-module list; the
+        adapter gives them a ``weight_type`` companion. Valid after
+        :meth:`build_name_map`."""
+        return frozenset()
 
     def configure_quant_config(
         self,

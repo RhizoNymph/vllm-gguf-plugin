@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import functools
 from functools import partial
+from typing import Optional
 
 import torch
 from vllm.model_executor.layers.fused_moe import (
@@ -17,9 +19,16 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from .. import ops
 from .moe_expert_spec import GGUFMoEExpertSpec
 from .moe_kernels import mask_padded_slots as _mask_padded_slots  # noqa: F401
-from .moe_kernels import run_gguf_moe, select_moe_kernel
+from .moe_kernels import (
+    grouped_vec_available,
+    has_mma_tail,
+    pad_for_mma,
+    run_gguf_moe,
+    select_moe_kernel,
+)
 from .params import (
     GGUFUninitializedWeightParameter,
     GGUFUninitializedWeightTypeParameter,
@@ -27,6 +36,16 @@ from .params import (
     _gguf_moe_weight_loader,
     _gguf_moe_weight_type_loader,
 )
+
+
+@functools.cache
+def _moe_mma_available(w13_type: int, w2_type: int, device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    with torch.cuda.device(device):
+        return ops.ggml_moe_mma_available(w13_type) and ops.ggml_moe_mma_available(
+            w2_type
+        )
 
 
 def _fused_moe_gguf(
@@ -38,11 +57,13 @@ def _fused_moe_gguf(
     weight_type: int,
     weight_type2: int,
     activation: str,
+    w13_scale: Optional[torch.Tensor] = None,  # noqa: UP045 (op schema)
+    w2_scale: Optional[torch.Tensor] = None,  # noqa: UP045
+    situ_beta: float | None = None,
+    situ_linear_beta: float | None = None,
     clamp_limit: float | None = None,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
-    situ_beta: float | None = None,
-    situ_linear_beta: float | None = None,
     w1_host_resident: bool = False,
     w2_host_resident: bool = False,
 ) -> torch.Tensor:
@@ -54,6 +75,10 @@ def _fused_moe_gguf(
         w2_type=weight_type2,
         host_resident=w1_host_resident or w2_host_resident,
         max_weight_bytes=max(w1.nbytes, w2.nbytes),
+        mma_available=_moe_mma_available(weight_type, weight_type2, x.device)
+        and has_mma_tail(w1, weight_type)
+        and has_mma_tail(w2, weight_type2),
+        grouped_vec=grouped_vec_available(weight_type, weight_type2),
     )
     return run_gguf_moe(
         kernel,
@@ -72,7 +97,23 @@ def _fused_moe_gguf(
         situ_linear_beta=situ_linear_beta,
         w13_host_resident=w1_host_resident,
         w2_host_resident=w2_host_resident,
+        w13_scale=w13_scale,
+        w2_scale=w2_scale,
     )
+
+
+def _gguf_moe_expert_scale_loader(
+    param: torch.nn.Parameter,
+    loaded_weight: torch.Tensor,
+    weight_name: str,
+    shard_id: str,
+    expert_id: int,
+    return_success: bool = False,
+) -> bool | None:
+    """Load one expert's output scale (``…experts.<e>.<proj>.expert_scale``)."""
+    del weight_name, shard_id
+    param.data[expert_id] = loaded_weight.reshape(()).to(param.dtype)
+    return True if return_success else None
 
 
 def _fused_moe_gguf_fake(
@@ -84,11 +125,13 @@ def _fused_moe_gguf_fake(
     weight_type: int,
     weight_type2: int,
     activation: str,
+    w13_scale: Optional[torch.Tensor] = None,  # noqa: UP045 (op schema)
+    w2_scale: Optional[torch.Tensor] = None,  # noqa: UP045
+    situ_beta: float | None = None,
+    situ_linear_beta: float | None = None,
     clamp_limit: float | None = None,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
-    situ_beta: float | None = None,
-    situ_linear_beta: float | None = None,
     w1_host_resident: bool = False,
     w2_host_resident: bool = False,
 ) -> torch.Tensor:
@@ -135,6 +178,15 @@ class GGUFMoEMethod(FusedMoEMethodBase):
     ):
         del params_dtype
         base_weight_loader = extra_weight_attrs.pop("weight_loader")
+        if getattr(self.quant_config, "moe_expert_scales", False):
+            # ggml's per-expert ``.scale`` beside NVFP4 experts (Inkling 2):
+            # each expert's GEMM output is multiplied by it.
+            for name in ("w13_expert_scale", "w2_expert_scale"):
+                scale = torch.nn.Parameter(
+                    torch.ones(num_experts, dtype=torch.float32), requires_grad=False
+                )
+                set_weight_attrs(scale, {"weight_loader": _gguf_moe_expert_scale_loader})
+                layer.register_parameter(name, scale)
         if self.expert_spec is not None:
             self._create_sized_weights(
                 layer,
@@ -268,6 +320,26 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             set_weight_attrs(weight_type, extra_weight_attrs)
             layer.register_parameter(f"{name}_weight_type", weight_type)
 
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        """Give device-resident experts the zeroed tail the MMA kernels read
+        past the last row (``pad_for_mma``); a no-op when K is a multiple of
+        512 values, and for host-resident (UVA) experts, which never take the
+        MMA path."""
+        for name in ("w13_weight", "w2_weight"):
+            param = getattr(layer, name, None)
+            weight_type = getattr(getattr(layer, f"{name}_type", None), "weight_type", 0)
+            if (
+                not isinstance(param, torch.Tensor)
+                or param.device.type != "cuda"
+                or _is_host_resident(param)
+                or not weight_type
+                or not _moe_mma_available(weight_type, weight_type, param.device)
+            ):
+                continue
+            padded = pad_for_mma(param.data, weight_type)
+            if padded is not param.data:
+                param.data = padded
+
     def get_fused_moe_quant_config(
         self, layer: torch.nn.Module
     ) -> FusedMoEQuantConfig | None:
@@ -309,4 +381,6 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             situ_linear_beta=moe.activation_situ_linear_beta,
             w1_host_resident=_is_host_resident(layer.w13_weight),
             w2_host_resident=_is_host_resident(layer.w2_weight),
+            w13_scale=getattr(layer, "w13_expert_scale", None),
+            w2_scale=getattr(layer, "w2_expert_scale", None),
         )

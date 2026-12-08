@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+from collections.abc import Mapping
+from types import MappingProxyType
 
 import torch
 
@@ -18,6 +20,7 @@ from .triton.gemm.utils import (
     GGML_TYPE_IQ3_XXS,
     GGML_TYPE_IQ4_NL,
     GGML_TYPE_IQ4_XS,
+    GGML_TYPE_NVFP4,
     GGML_TYPE_Q2_K,
     GGML_TYPE_Q3_K,
     GGML_TYPE_Q4_0,
@@ -51,7 +54,8 @@ except ImportError:
 # Effective CUDA usage: only when enabled AND available.
 _CUDA_ENABLED = _USE_CUDA and _CUDA_AVAILABLE
 
-_CUDA_GEMV_QUANT_TYPES = frozenset(
+# ggml types each CUDA op serves; anything else goes to the Triton kernels.
+_CUDA_DEQUANT_QUANT_TYPES = frozenset(
     {
         GGML_TYPE_Q4_0,
         GGML_TYPE_Q4_1,
@@ -74,6 +78,9 @@ _CUDA_GEMV_QUANT_TYPES = frozenset(
         GGML_TYPE_IQ1_M,
     }
 )
+# NVFP4 has CUDA vector kernels (llama.cpp's vec_dot_nvfp4_q8_1) but no CUDA
+# dequantize or MMQ kernel: those stay on Triton.
+_CUDA_GEMV_QUANT_TYPES = _CUDA_DEQUANT_QUANT_TYPES | {GGML_TYPE_NVFP4}
 _CUDA_GEMM_QUANT_TYPES = frozenset(
     {
         GGML_TYPE_Q4_0,
@@ -88,9 +95,23 @@ _CUDA_GEMM_QUANT_TYPES = frozenset(
         GGML_TYPE_Q6_K,
     }
 )
+CUDA_OP_QUANT_TYPES: Mapping[str, frozenset[int]] = MappingProxyType(
+    {
+        "ggml_dequantize": _CUDA_DEQUANT_QUANT_TYPES,
+        "ggml_mul_mat_vec_a8": _CUDA_GEMV_QUANT_TYPES,
+        "ggml_moe_a8_vec": _CUDA_GEMV_QUANT_TYPES,
+        "ggml_mul_mat_a8": _CUDA_GEMM_QUANT_TYPES,
+        "ggml_moe_a8": _CUDA_GEMM_QUANT_TYPES,
+        # The block size must match the grouped kernel ggml_moe_a8 picks.
+        "ggml_moe_get_block_size": _CUDA_GEMM_QUANT_TYPES,
+    }
+)
 
 
 def _cuda_kernel_available(op_name: str, quant_type: int | None = None) -> bool:
+    """True when the CUDA extension serves ``op_name`` for ``quant_type``
+    (or, without a type, when it has the op at all: ops whose type support is
+    queried from the extension, e.g. ``ggml_moe_mma``)."""
     if not _CUDA_ENABLED:
         return False
     namespace = getattr(torch.ops, "_C_gguf", None)
@@ -98,11 +119,7 @@ def _cuda_kernel_available(op_name: str, quant_type: int | None = None) -> bool:
         return False
     if quant_type is None:
         return True
-    return int(quant_type) in _CUDA_GEMV_QUANT_TYPES
-
-
-def _cuda_gemm_kernel_available(op_name: str, quant_type: int) -> bool:
-    return _cuda_kernel_available(op_name) and int(quant_type) in _CUDA_GEMM_QUANT_TYPES
+    return int(quant_type) in CUDA_OP_QUANT_TYPES[op_name]
 
 
 # --- Fake implementations for CUDA custom ops (needed for torch.compile) ---
@@ -175,6 +192,44 @@ if (
         return torch.empty((X.size(0) * top_k, row), dtype=X.dtype, device=W.device)
 
 
+if (
+    _CUDA_AVAILABLE
+    and hasattr(torch.ops, "_C_gguf")
+    and hasattr(torch.ops._C_gguf, "ggml_moe_mma")
+):
+
+    @register_fake("_C_gguf::ggml_moe_mma_route")
+    def _ggml_moe_mma_route_fake(
+        topk_ids: torch.Tensor, num_experts: int
+    ) -> torch.Tensor:
+        return torch.empty(
+            (topk_ids.numel() + num_experts + 1,),
+            dtype=torch.int32,
+            device=topk_ids.device,
+        )
+
+    @register_fake("_C_gguf::ggml_moe_mma")
+    def _ggml_moe_mma_fake(
+        X: torch.Tensor,
+        W: torch.Tensor,
+        route: torch.Tensor,
+        quant_type: int,
+        top_k: int,
+        mmq_x: int = 0,
+        input: int = 0,
+    ) -> torch.Tensor:
+        routes = route.numel() - W.shape[0] - 1
+        return torch.empty((routes, W.shape[1]), dtype=torch.float32, device=W.device)
+
+    @register_fake("_C_gguf::ggml_moe_weighted_sum")
+    def _ggml_moe_weighted_sum_fake(
+        Y: torch.Tensor, topk_weights: torch.Tensor, dtype: torch.dtype
+    ) -> torch.Tensor:
+        return torch.empty(
+            (topk_weights.shape[0], Y.shape[1]), dtype=dtype, device=Y.device
+        )
+
+
 # --- Public API ---
 
 
@@ -203,7 +258,7 @@ def ggml_mul_mat_a8(
     quant_type: int,
     row: int,
 ) -> torch.Tensor:
-    if _cuda_gemm_kernel_available("ggml_mul_mat_a8", quant_type):
+    if _cuda_kernel_available("ggml_mul_mat_a8", quant_type):
         return torch.ops._C_gguf.ggml_mul_mat_a8(W, X, quant_type, row)
     return ggml_mul_mat_a8_triton(W, X, quant_type, row)
 
@@ -219,7 +274,7 @@ def ggml_moe_a8(
     top_k: int,
     tokens: int,
 ) -> torch.Tensor:
-    if _cuda_gemm_kernel_available("ggml_moe_a8", quant_type):
+    if _cuda_kernel_available("ggml_moe_a8", quant_type):
         return torch.ops._C_gguf.ggml_moe_a8(
             X,
             W,
@@ -276,8 +331,57 @@ def ggml_moe_a8_vec(
     )
 
 
+#: ggml_moe_mma ``input`` kinds (MoEMMAInput in gguf_kernel.cu).
+MOE_MMA_INPUT_PLAIN = 0
+MOE_MMA_INPUT_SILU_AND_MUL = 1
+
+
+def ggml_moe_mma_available(quant_type: int) -> bool:
+    """Whether the tensor-core (llama.cpp MMA MMQ) MoE kernels serve this type
+    on the current device."""
+    return _cuda_kernel_available("ggml_moe_mma") and bool(
+        torch.ops._C_gguf.ggml_moe_mma_supported(int(quant_type))
+    )
+
+
+def ggml_moe_mma_route(topk_ids: torch.Tensor, num_experts: int) -> torch.Tensor:
+    """int32 [tokens * top_k] routes grouped by expert, then [num_experts + 1]
+    expert bounds (llama.cpp ``mm_ids_helper`` layout). ``topk_ids`` must be
+    contiguous int32 in ``[0, num_experts)``."""
+    return torch.ops._C_gguf.ggml_moe_mma_route(topk_ids, num_experts)
+
+
+def ggml_moe_mma(
+    X: torch.Tensor,
+    W: torch.Tensor,
+    route: torch.Tensor,
+    quant_type: int,
+    top_k: int,
+    mmq_x: int = 0,
+    input: int = MOE_MMA_INPUT_PLAIN,
+) -> torch.Tensor:
+    """fp32 ``[tokens * top_k, W.shape[1]]``: each route's activation row (X has
+    one row per token or one per route) times its expert's weights.
+
+    ``input`` = ``MOE_MMA_INPUT_SILU_AND_MUL`` takes X as fp32 gate||up rows
+    (one per route) and applies silu(gate) * up while quantizing them.
+    ``mmq_x`` overrides the kernel's tile width (routes per tile); 0 lets it
+    choose."""
+    return torch.ops._C_gguf.ggml_moe_mma(
+        X, W, route, quant_type, top_k, mmq_x, input
+    )
+
+
+def ggml_moe_weighted_sum(
+    Y: torch.Tensor, topk_weights: torch.Tensor, dtype: torch.dtype
+) -> torch.Tensor:
+    """``[tokens, H]`` in ``dtype``: per-token sum of fp32 route rows of ``Y``
+    weighted by ``topk_weights``."""
+    return torch.ops._C_gguf.ggml_moe_weighted_sum(Y, topk_weights, dtype)
+
+
 def ggml_moe_get_block_size(quant_type: int) -> int:
-    if _cuda_gemm_kernel_available("ggml_moe_get_block_size", quant_type):
+    if _cuda_kernel_available("ggml_moe_get_block_size", quant_type):
         return torch.ops._C_gguf.ggml_moe_get_block_size(quant_type)
     return get_triton_moe_block_m(quant_type)
 

@@ -18,6 +18,11 @@ Tensor ggml_moe_a8(Tensor X, Tensor W, Tensor sorted_token_ids,
 Tensor ggml_moe_a8_vec(Tensor X, Tensor W, Tensor topk_ids, int64_t top_k,
                        int64_t type, int64_t row, int64_t tokens);
 int64_t ggml_moe_get_block_size(int64_t type);
+bool ggml_moe_mma_supported(int64_t type);
+Tensor ggml_moe_mma_route(Tensor topk_ids, int64_t num_experts);
+Tensor ggml_moe_mma(Tensor X, Tensor W, Tensor route, int64_t type,
+                    int64_t top_k, int64_t mmq_x, int64_t input);
+Tensor ggml_moe_weighted_sum(Tensor Y, Tensor topk_weights, ScalarType dtype);
 
 STABLE_TORCH_LIBRARY(_C_gguf, ops) {
   ops.def(
@@ -38,6 +43,14 @@ STABLE_TORCH_LIBRARY(_C_gguf, ops) {
       "Tensor topk_ids, int top_k, "
       "int type, SymInt row, SymInt tokens) -> Tensor");
   ops.def("ggml_moe_get_block_size(int type) -> int");
+  ops.def("ggml_moe_mma_supported(int type) -> bool");
+  ops.def("ggml_moe_mma_route(Tensor topk_ids, int num_experts) -> Tensor");
+  ops.def(
+      "ggml_moe_mma(Tensor X, Tensor W, Tensor route, int type, int top_k, "
+      "int mmq_x=0, int input=0) -> Tensor");
+  ops.def(
+      "ggml_moe_weighted_sum(Tensor Y, Tensor topk_weights, ScalarType dtype) "
+      "-> Tensor");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C_gguf, CUDA, ops) {
@@ -46,10 +59,14 @@ STABLE_TORCH_LIBRARY_IMPL(_C_gguf, CUDA, ops) {
   ops.impl("ggml_mul_mat_a8", TORCH_BOX(&ggml_mul_mat_a8));
   ops.impl("ggml_moe_a8", TORCH_BOX(&ggml_moe_a8));
   ops.impl("ggml_moe_a8_vec", TORCH_BOX(&ggml_moe_a8_vec));
+  ops.impl("ggml_moe_mma_route", TORCH_BOX(&ggml_moe_mma_route));
+  ops.impl("ggml_moe_mma", TORCH_BOX(&ggml_moe_mma));
+  ops.impl("ggml_moe_weighted_sum", TORCH_BOX(&ggml_moe_weighted_sum));
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C_gguf, CompositeExplicitAutograd, ops) {
   ops.impl("ggml_moe_get_block_size", TORCH_BOX(&ggml_moe_get_block_size));
+  ops.impl("ggml_moe_mma_supported", TORCH_BOX(&ggml_moe_mma_supported));
 }
 
 static struct PyModuleDef _module_def = {

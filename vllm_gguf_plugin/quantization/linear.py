@@ -61,6 +61,58 @@ from .utils import (
 _MMQ_SAFE = int(os.environ.get("VLLM_GGUF_MMQ_SAFE", "0"))
 
 
+# VLLM_GGUF_MMA_MMQ=1 routes ggml_mul_mat_a8 to llama.cpp's tensor-core MMQ
+# (gguf_kernel.cu). Its cost is flat from 2 to 16 rows, while mmvq re-does the
+# dequantize-and-dot work for every row, so with it on, small batches (MTP
+# verification, a few concurrent decodes) switch from mmvq earlier. RTX 3090,
+# Qwen3.8-Flash-Next shapes, us per call (mmvq_bench.py, CUDA graph replay):
+#   Q6_K [10240x2560]  M1 vec 37 / mma 45, M2 50 / 45, M3 63 / 45, M8 141 / 46
+#   Q6_K [248320x2560] M1 741 / 764, M2 1102 / 765, M3 1426 / 773
+#   Q6_K [640x2560]    M4 12.7 / 13.7, M6 16.5 / 13.5
+#   Q8_0 [10240x2560]  M3 44.6 / 48.1, M4 57.3 / 48.3
+#   Q8_0 [2560x640]    M6 10.5 / 13.1, M8 13.0 / 13.1
+# Rows from which the MMA path is used, for weights of at least
+# _MMA_LARGE_WEIGHT_BYTES and for smaller ones (the MMA path's fixed cost,
+# ~13 us for its quantize/convert launches, dominates small weights). Other
+# types keep the mmvq thresholds below.
+_MMA_MMQ = os.environ.get("VLLM_GGUF_MMA_MMQ", "0") not in ("", "0")
+_MMA_MIN_ROWS = {
+    int(WeightType.Q6_K): (2, 6),
+    int(WeightType.Q8_0): (4, 8),
+}
+_MMA_LARGE_WEIGHT_BYTES = 4 * 1024 * 1024
+# Q6_K batches of up to this many rows take the interleaved mmvq kernel
+# (csrc/gguf/mmvq_il.cuh: each weight block decoded once for every row, one
+# vector load per activation int), which beats the tensor-core MMQ at every
+# size up to 8. RTX 3090, us per call, il / mma: Q6_K [10240x2560] M1 27.6 /
+# 44.6, M4 30.6 / 45.2, M8 46.2 / 45.7; [2560x6144] M4 21.4 / 32.9, M8 28.1 /
+# 33.1. Opt-in like the other small-batch switches (measured on one GPU
+# model): VLLM_GGUF_MMVQ_IL=1, read here and once by the extension.
+_MMVQ_IL_MAX_ROWS = 8
+_MMVQ_IL = os.environ.get("VLLM_GGUF_MMVQ_IL", "0") not in ("", "0")
+_MMVQ_IL_TYPES = {int(WeightType.Q6_K)}
+
+
+def _whole_mma_steps(weight: torch.Tensor, weight_type: int) -> bool:
+    """Whether rows are whole 256-value MMA steps (else the MMA path is not
+    taken for this weight; see ggml_mul_mat_a8)."""
+    block_size, type_size = gguf.GGML_QUANT_SIZES[WeightType(int(weight_type))]
+    return weight.shape[-1] // type_size * block_size % 256 == 0
+
+
+def _mmvq_max_rows(weight: torch.Tensor, weight_type: int) -> int:
+    """Largest batch the mmvq kernel takes for this weight."""
+    if _MMVQ_IL and int(weight_type) in _MMVQ_IL_TYPES:
+        return _MMVQ_IL_MAX_ROWS
+    if _MMA_MMQ and int(weight_type) in _MMA_MIN_ROWS and _whole_mma_steps(weight, weight_type):
+        large, small = _MMA_MIN_ROWS[int(weight_type)]
+        nbytes = weight.numel() * weight.element_size()
+        return (large if nbytes >= _MMA_LARGE_WEIGHT_BYTES else small) - 1
+    if weight_type in IMATRIX_QUANT_TYPES:
+        return 8 if weight.shape[0] > 5120 else 16
+    return 2 if weight.shape[0] > 5120 else 6
+
+
 def _dequant_gemm(
     x: torch.Tensor, weight: torch.Tensor, weight_type: int
 ) -> torch.Tensor:
@@ -79,13 +131,12 @@ def _prefer_dequant_gemm(x: torch.Tensor, weight_type: int) -> bool:
 def _fused_mul_mat_gguf(
     x: torch.Tensor, weight: torch.Tensor, weight_type: int
 ) -> torch.Tensor:
-    if weight_type in IMATRIX_QUANT_TYPES:
-        mmvq_safe = 8 if weight.shape[0] > 5120 else 16
-    else:
-        mmvq_safe = 2 if weight.shape[0] > 5120 else 6
+    mmvq_safe = _mmvq_max_rows(weight, weight_type)
     if x.shape[0] == 0:
         return torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
     if weight_type in UNQUANTIZED_TYPES:
+        if weight.dtype != x.dtype:
+            weight = weight.to(x.dtype)
         return x @ weight.T
     # The ggml kernels read x as dense rows (row stride == width); a view into
     # a wider fused projection (e.g. KDA's f_a / g_a slices) is not.
@@ -121,6 +172,60 @@ try:
     fused_mul_mat_gguf = torch.ops.vllm._fused_mul_mat_gguf
 except AttributeError as error:
     raise error
+
+
+def gguf_shard_weight(weight: torch.Tensor, shard: str) -> torch.Tensor:
+    """One shard of a merged GGUF weight as a contiguous [rows, bytes] tensor:
+    a view of the packed storage when shards have different widths, else the
+    rows of the padded 2D weight (whole rows, also contiguous)."""
+    start, end, size = weight.shard_offset_map[shard]
+    byte_offsets = getattr(weight, "shard_byte_offset_map", None)
+    if byte_offsets is None:
+        return weight[start:end, :size]
+    begin = byte_offsets[shard]
+    return weight.data.view(-1)[begin : begin + (end - start) * size].view(
+        end - start, size
+    )
+
+
+_FLAT_ALIGN = 16
+
+
+def _shard_types(layer: torch.nn.Module) -> dict[int | str, int]:
+    """ggml type of every loaded shard of a merged GGUF linear."""
+    weight_type = layer.weight_type
+    return {
+        idx: weight_type.shard_weight_type.get(idx, weight_type.weight_type)
+        for idx in layer.weight.shard_id
+    }
+
+
+def _flat_shard_groups(
+    layout: dict[int | str, tuple[int, int, int, torch.dtype]],
+    types: dict[int | str, int],
+) -> list[tuple[int, int, int, torch.dtype, int]]:
+    """Runs of consecutive flat shards with one ggml type, row width and dtype
+    that sit back to back in the buffer, as ``(start, rows, cols, dtype,
+    type)``: each run is one ``[rows, cols]`` matrix, so one GEMM (one
+    activation quantization) serves all of its shards."""
+    groups: list[tuple[int, int, int, torch.dtype, int]] = []
+    for idx, (start, rows, cols, dtype) in layout.items():
+        if groups:
+            g_start, g_rows, g_cols, g_dtype, g_type = groups[-1]
+            g_end = g_start + g_rows * g_cols * torch.empty((), dtype=g_dtype).element_size()
+            if (g_type, g_cols, g_dtype) == (types[idx], cols, dtype) and g_end == start:
+                groups[-1] = (g_start, g_rows + rows, g_cols, g_dtype, g_type)
+                continue
+        groups.append((start, rows, cols, dtype, types[idx]))
+    return groups
+
+
+def _flat_shard(
+    weight: torch.Tensor, entry: tuple[int, int, int, torch.dtype]
+) -> torch.Tensor:
+    start, rows, cols, dtype = entry
+    size = rows * cols * torch.empty((), dtype=dtype).element_size()
+    return weight.data[start : start + size].view(dtype).view(rows, cols)
 
 
 @register_weight_loader_v2_supported_method
@@ -222,6 +327,16 @@ class GGUFLinearMethod(LinearMethodBase):
         weight = layer.weight
         shard_id_map = weight.shard_id_map
         shard_id = weight.shard_id
+        # A dense (F32/F16/BF16) shard beside quantized ones cannot share the
+        # uint8 rows below: such shards are stored back to back, each read
+        # back as its own dtype and type. Quantized shards of different types
+        # take the packed layout below.
+        if (
+            len(weight.data_container) > 1
+            and len({data.dtype for data in weight.data_container}) > 1
+        ):
+            self._create_flat_weight_param(layer)
+            return
         if len(data_container := weight.data_container) > 1:
             dtype = {data.dtype for data in data_container}
             assert len(dtype) == 1, ValueError(
@@ -235,15 +350,31 @@ class GGUFLinearMethod(LinearMethodBase):
             )
             shard_offset_map = dict[str, tuple[int, int, int]]()
             ordered_shard_ids = _gguf_ordered_shard_ids(shard_id)
+            # Shards of one width fill whole rows; shards of different widths
+            # (mixed quant types, e.g. Q4_K q/k with a Q6_K v) are packed
+            # back to back instead, so each one is a contiguous tensor
+            # (`gguf_shard_weight`) and is not copied out on every forward.
+            packed = len({data.size(1) for data in data_container}) > 1
+            flat = padded_data.view(-1)
             current_offset = 0
+            current_byte = 0
+            shard_byte_offset_map = dict[str, int]()
             for idx in ordered_shard_ids:
                 id_in_container = shard_id_map[idx]
+                shard = data_container[id_in_container]
                 start = current_offset
-                end = start + data_container[id_in_container].size(0)
-                size = data_container[id_in_container].size(1)
-                padded_data[start:end, :size] = data_container[id_in_container]
+                end = start + shard.size(0)
+                size = shard.size(1)
+                if packed:
+                    flat[current_byte : current_byte + shard.numel()].copy_(
+                        shard.reshape(-1)
+                    )
+                else:
+                    padded_data[start:end, :size] = shard
                 shard_offset_map[idx] = (start, end, size)
+                shard_byte_offset_map[idx] = current_byte
                 current_offset = end
+                current_byte += shard.numel()
             padded_param = GGUFWeightParameter(
                 data=padded_data,
                 weight_loader=weight.weight_loader,
@@ -257,12 +388,65 @@ class GGUFLinearMethod(LinearMethodBase):
             if hasattr(weight, "ignore_warning"):
                 padded_param.ignore_warning = weight.ignore_warning
             set_weight_attrs(padded_param, {"shard_offset_map": shard_offset_map})
+            if packed:
+                set_weight_attrs(
+                    padded_param, {"shard_byte_offset_map": shard_byte_offset_map}
+                )
             weight.data_container.clear()
             weight.shard_id.clear()
             weight.shard_id_map.clear()
             if weight.data.numel() > 0:
                 weight.data = torch.empty(0, dtype=weight.dtype, device=weight.device)
             layer.register_parameter("weight", padded_param)
+
+    def _create_flat_weight_param(self, layer: torch.nn.Module) -> None:
+        """Store shards of different ggml types back to back in one byte
+        buffer (16-byte aligned), without padding rows to the widest shard.
+
+        Each shard is read back as its own type in :meth:`apply`; a dense
+        (F32/F16/BF16) shard keeps its dtype through a view of its bytes.
+        """
+        weight = layer.weight
+        ordered = _gguf_ordered_shard_ids(weight.shard_id)
+        layout: dict[int | str, tuple[int, int, int, torch.dtype]] = {}
+        offset = 0
+        for idx in ordered:
+            data = weight.data_container[weight.shard_id_map[idx]]
+            offset = -(-offset // _FLAT_ALIGN) * _FLAT_ALIGN
+            layout[idx] = (offset, data.shape[0], data.shape[1], data.dtype)
+            offset += data.numel() * data.element_size()
+        flat = torch.zeros(offset, dtype=torch.uint8, device=weight.device)
+        for idx in ordered:
+            start, rows, cols, dtype = layout[idx]
+            data = weight.data_container[weight.shard_id_map[idx]].contiguous()
+            flat[start : start + data.numel() * data.element_size()] = data.view(
+                -1
+            ).view(torch.uint8)
+        flat_param = GGUFWeightParameter(
+            data=flat,
+            weight_loader=weight.weight_loader,
+            input_dim=weight.input_dim,
+            output_dim=weight.output_dim,
+            tensor_shape=weight.tensor_shape,
+        )
+        flat_param.data_container = []
+        flat_param.shard_id = ordered
+        flat_param.shard_id_map = dict(weight.shard_id_map)
+        if hasattr(weight, "ignore_warning"):
+            flat_param.ignore_warning = weight.ignore_warning
+        set_weight_attrs(
+            flat_param,
+            {
+                "flat_shard_layout": layout,
+                "flat_shard_groups": _flat_shard_groups(layout, _shard_types(layer)),
+            },
+        )
+        weight.data_container.clear()
+        weight.shard_id.clear()
+        weight.shard_id_map.clear()
+        if weight.data.numel() > 0:
+            weight.data = torch.empty(0, dtype=weight.dtype, device=weight.device)
+        layer.register_parameter("weight", flat_param)
 
     def apply(
         self,
@@ -277,6 +461,17 @@ class GGUFLinearMethod(LinearMethodBase):
         # The GGUF kernels take 2D inputs, so flatten any leading batch dims
         lead_shape = x.shape[:-1]
         x = x.reshape(-1, x.shape[-1])
+
+        groups = getattr(layer.weight, "flat_shard_groups", None)
+        if groups is not None:
+            parts = [
+                fused_mul_mat_gguf_op(x, _flat_shard(layer.weight, group[:4]), group[4])
+                for group in groups
+            ]
+            out = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+            if bias is not None:
+                out.add_(bias)
+            return out.view(*lead_shape, -1)
 
         shard_id = layer.weight.shard_id
         if shard_id:
@@ -294,14 +489,11 @@ class GGUFLinearMethod(LinearMethodBase):
                 return out.view(*lead_shape, -1)
             result = []
             for idx in shard_id:
-                start, end, offset = layer.weight.shard_offset_map[idx]
                 weight_type = layer.weight_type.shard_weight_type.get(
                     idx, fallback_wtype
                 )
                 result.append(
-                    fused_mul_mat_gguf_op(
-                        x, weight[start:end, :offset].contiguous(), weight_type
-                    )
+                    fused_mul_mat_gguf_op(x, gguf_shard_weight(weight, idx), weight_type)
                 )
             out = torch.cat(result, axis=1)
         else:

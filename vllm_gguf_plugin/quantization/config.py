@@ -44,6 +44,9 @@ class GGUFConfig(QuantizationConfig):
         # (offloadable) expert parameters. Modules without a spec keep the
         # lazily materialized parameters.
         self.moe_expert_specs: dict[str, GGUFMoEExpertSpec] = {}
+        # Routed experts carry a per-expert output scale (ggml's ``.scale``
+        # beside NVFP4 experts), set by the weights adapter.
+        self.moe_expert_scales = False
 
     def __repr__(self) -> str:
         return "GGUFConfig()"

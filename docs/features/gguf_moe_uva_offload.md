@@ -91,8 +91,9 @@ type.
 | kernel | reads per expert per call | used for |
 |---|---|---|
 | `VEC` (`ggml_moe_a8_vec`) | one per routed (token, slot) | decode / small batches |
-| `MMQ` (`ggml_moe_a8`) | one per token block | device-resident standard/K quants, > 64 tokens |
-| `DEQUANT_GROUPED` | one | host-resident experts once `tokens*top_k >= experts`; device-resident IQ experts once `tokens*top_k >= 9*experts`; device-resident K quants once `tokens*top_k >= 24*experts`, or when a stacked tensor exceeds 2 GiB (CUDA MMQ uses 32-bit offsets and faults) |
+| `MMA` (`ggml_moe_mma`) | one per tile of <= 128 routes | device-resident standard/K quants on sm_75+, `0.75 <= tokens*top_k/experts < 144` (see `gguf_moe_mma.md`) |
+| `MMQ` (`ggml_moe_a8`) | one per token block | device-resident standard/K quants without the MMA kernels, > 64 tokens |
+| `DEQUANT_GROUPED` | one | host-resident experts once `tokens*top_k >= experts`; device-resident IQ experts once `tokens*top_k >= 9*experts`; device-resident K quants once `tokens*top_k >= 144*experts` (MMA) or `>= 24*experts` (DP4A MMQ), or, without MMA, when a stacked tensor exceeds 2 GiB (CUDA MMQ uses 32-bit offsets and faults) |
 | `NAIVE` | per token | unquantized experts |
 
 Thresholds are in routes per expert (`tokens * top_k / experts`) because the

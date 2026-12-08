@@ -90,7 +90,7 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 }
 
 // From ggml.c. Only the block sizes for types we instantiate MMQ kernels for;
-// anything else is rejected by gguf_mma::supported() before reaching here.
+// anything else is rejected by gguf_mma::supported{,_moe}() before reaching here.
 extern "C" int64_t ggml_blck_size(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q4_0: return QK4_0;
@@ -102,7 +102,16 @@ extern "C" int64_t ggml_blck_size(enum ggml_type type) {
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
-        case GGML_TYPE_Q6_K: return QK_K;
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ4_XS: return QK_K;
+        case GGML_TYPE_IQ4_NL: return QK4_NL;
+        case GGML_TYPE_NVFP4: return QK_NVFP4;
         default:
             GGML_ABORT("ggml_blck_size: unsupported type %d", (int) type);
     }
@@ -118,7 +127,16 @@ struct single_slot_pool : ggml_cuda_pool {
     size_t capacity = 0;
     int device = 0;
 
-    explicit single_slot_pool(int device) : device(device) {}
+    // Sized up front for the largest stream-k fixup (one mmq_x * mmq_y fp32
+    // tile per SM, both at most 128) so that alloc() never reallocates. A
+    // reallocation would cudaFree, which is illegal while a CUDA graph is being
+    // captured, and MoE/GEMM calls can be captured at shapes never seen before.
+    explicit single_slot_pool(int device) : device(device) {
+        constexpr size_t kMaxTile = 128 * 128;
+        size_t actual = 0;
+        alloc((size_t) ggml_cuda_info().devices[device].nsm * kMaxTile * sizeof(float),
+              &actual);
+    }
 
     ~single_slot_pool() override {
         if (ptr != nullptr) {

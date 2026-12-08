@@ -180,8 +180,14 @@ From llama.cpp `conversion/inkling2.py` (`Inkling2Model`,
   Q8_0/Q6_K/Q5_K beside a BF16 sink) are stored back to back in one byte
   buffer (16-byte aligned shards) and read per shard as its type, instead of
   padding every row to the widest shard (4608-byte BF16 rows beside
-  2448-byte Q8_0 rows would add ~0.34 GB). Uniform-type merges keep the
-  fused 2-D layout.
+  2448-byte Q8_0 rows would add ~0.34 GB). A run of back-to-back shards of
+  one type and row width is one `[rows, cols]` matrix (`flat_shard_groups`),
+  so it takes one GEMM: on most layers q, r and gate are all Q8_0, and the
+  `q_proj` is two GEMMs (quantized run + BF16 sink) instead of four, with one
+  activation quantization (RTX 3090 decode 110.8 -> 114.2 tok/s). The
+  stored layout is unchanged. Only merges with a dense shard (mixed dtypes) take this layout;
+  quantized shards of different types alone take the packed layout of
+  `gguf_merged_shards.md`.
 * Dense experts (UD-Q8_K_XL layers 20-23, BF16) carry a `weight_type`
   companion so `GGUFMoEMethod` serves them (slow fallback path).
 * The DSpark Q8_0 projections are dequantized to BF16 (0.40 -> 0.65 GB).

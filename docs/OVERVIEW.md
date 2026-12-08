@@ -209,6 +209,17 @@ Features Index:
       - vllm_gguf_plugin.ops.ggml_moe_a8_vec
     depends_on: [gguf_moe_vec_rows]
     doc: docs/features/gguf_moe_vec_grouped.md
+  gguf_moe_vec_fused_epilogue:
+    description: >
+      The MoE vec (decode) path's elementwise work (per-expert scales, SiLU /
+      SiTU, router weighting, top-k sum) in two Triton launches instead of
+      ~16 small kernels; padded slots skipped instead of masked.
+    entry_points:
+      - vllm_gguf_plugin.quantization.moe_kernels.run_gguf_moe
+      - vllm_gguf_plugin.triton.moe_epilogue.gated_act_rows
+      - vllm_gguf_plugin.triton.moe_epilogue.weighted_route_sum
+    depends_on: [gguf_moe_mma]
+    doc: docs/features/gguf_moe_vec_fused_epilogue.md
   inkling2:
     description: >
       Serving unsloth's Inkling-2-Mini GGUF (ggml inkling2, looped MoE) on the

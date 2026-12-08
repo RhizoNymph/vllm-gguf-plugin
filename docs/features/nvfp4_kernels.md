@@ -9,13 +9,15 @@ CUDA vector kernels that serve decode: the dense matrix-vector kernel
 is what Inkling 2 Mini GGUFs store the experts of layers 0-19 in (44 of 48
 layer visits); see `inkling2.md` for the model.
 
-Not in scope: a CUDA dequantize or MMQ (prefill) kernel for NVFP4. Prefill
-stays on the Triton kernels (grouped fused MoE; dequantize + cuBLAS for
-dense layers). The vendored llama.cpp MMA MMQ (`mmq_mma.cu`, opt-in via
-`VLLM_GGUF_MMA_MMQ`) has NVFP4 tile loaders, but it is dense-only, so wiring
-it would not reach the MoE experts, which are the only NVFP4 tensors in
-published files; the plugin's own DP4A MMQ/MoE kernels (`mmq.cuh`,
-`moe.cuh`) predate NVFP4.
+MoE prefill on tensor cores: NVFP4 experts run on the vendored llama.cpp MMA
+MMQ in expert-id mode (`GGUFMoEKernel.MMA`, see `gguf_moe_mma.md`) through
+upstream's `load_tiles_nvfp4` / `mmq_type_traits<..., GGML_TYPE_NVFP4>`.
+
+Not in scope: a CUDA dequantize kernel for NVFP4 or dense NVFP4 MMA (no
+published file has dense NVFP4 tensors); dense prefill stays on Triton
+dequantize + cuBLAS. The plugin's own DP4A MMQ/MoE kernels (`mmq.cuh`,
+`moe.cuh`) predate NVFP4; without the MMA kernels (pre-Turing) NVFP4 prefill
+takes its Triton grouped kernel.
 
 ## Format
 
@@ -40,20 +42,26 @@ rows (6, or 2 for weights over 5120 rows) call `ops.ggml_mul_mat_vec_a8`;
 larger batches fall through to `_dequant_gemm` (NVFP4 is in `DEQUANT_TYPES`,
 not `MMQ_QUANT_TYPES`): `ops.ggml_dequantize` (Triton) then `x @ W.T`.
 
-### MoE (`quantization/fused_moe.py`)
+### MoE (`quantization/moe_kernels.py`)
 
-`_fused_moe_gguf` asks `select_moe_kernel(weight_type, weight_type2,
-num_tokens)` for a `MoEKernel`:
+`_fused_moe_gguf` asks `select_moe_kernel` (routes per expert = tokens x
+top_k / experts) for a `GGUFMoEKernel`; for Inkling 2 Mini (128 experts,
+top-8):
 
-| Kernel | When | NVFP4 runs on |
+| Kernel | When (device-resident NVFP4 pair) | NVFP4 runs on |
 |---|---|---|
-| `GROUPED` | `num_tokens > GROUPED_MOE_MIN_TOKENS` (64) and both types share a grouped backend: both in `MMQ_QUANT_TYPES` (CUDA MMQ) or both in `FP4_QUANT_TYPES` (Triton) | `ops.ggml_moe_a8` -> Triton `ggml_moe_a8_triton`, tokens aligned with `ops.ggml_moe_get_block_size` (Triton's `BLOCK_M`) |
-| `VECTOR` | otherwise, both types in `MOE_VEC_QUANT_TYPES` | `ops.ggml_moe_a8_vec` -> CUDA `moe_vec_q<…, block_nvfp4, …>` |
-| `PER_TOKEN` | anything else (dense / unknown types) | n/a |
+| `VEC` | below `MMA_MIN_ROUTES_PER_EXPERT_FP4` (2.4 -> up to 38 tokens; vec 423 / mma 977 us per layer at 8 tokens, 2090 / 1954 at 40) | `ops.ggml_moe_a8_vec` -> CUDA `moe_vec_q<…, block_nvfp4, …>` |
+| `MMA` | up to `MMA_GROUPED_ROUTES_PER_EXPERT` (144 -> 2304 tokens) | `ops.ggml_moe_mma` (tensor cores, q8_1 activations) |
+| `DEQUANT_GROUPED` | above | Triton dequantize per expert chunk + vLLM's grouped GEMM |
+| `MMQ` | no MMA kernels and > 64 tokens, both types NVFP4 | `ops.ggml_moe_a8` -> Triton `ggml_moe_a8_triton` |
+| `NAIVE` | dense / unknown types | n/a |
 
-A grouped launch aligns the tokens once with one block size for both GEMMs,
-which is why a pair such as NVFP4 gate/up with a Q5_0 down projection stays on
-`VECTOR` at any token count.
+A grouped `ggml_moe_a8` launch aligns the tokens once with one block size for
+both GEMMs, so it never mixes NVFP4 (Triton block) with a CUDA MMQ type;
+mixed pairs without MMA run vec, then dequantize-grouped. Per-expert output
+scales are applied by `run_gguf_moe` on every path: `w13_scale` scales the
+gate/up rows (one per route, in (token, slot) order on every path) before the
+activation, `w2_scale` folds into the routing weights.
 
 ### Op dispatch (`ops.py`)
 
@@ -67,10 +75,17 @@ Otherwise the op runs its Triton kernel. NVFP4 is in the sets of
 
 1. `quantize_row_q8_1_cuda` quantizes the activations to q8_1 (int8 per 32
    values, scale and sum as `half2`), rows padded to 512 values.
-2. `mul_mat_vec_q` / `moe_vec_q` (one warp per output row; for MoE, grid z
-   = token x top-k slot, the expert read from `topk_ids`) iterate the row's
+2. `mul_mat_vec_q` (dense; one warp per output row) iterates the row's
    NVFP4 blocks with `qk = 64`, `qi = QI_NVFP4 = 8`, `vdr = 4`: two threads
-   per block, each covering two 16-value sub-blocks.
+   per block, each covering two 16-value sub-blocks. The MoE kernel
+   `moe_vec_nvfp4` (grid z = token x top-k slot, expert from `topk_ids`)
+   gives each lane one 16-value sub-block and lays the sub-blocks of 2 or 4
+   rows over the warp so every iteration is full (rows of 36 / 18 blocks
+   left the generic layout's last iteration partly idle); the E2M1 table is
+   in immediates and the UE4M3 decode is built from bits
+   (`nvfp4_ue4m3_half_bits`, equal to `nvfp4_ue4m3_to_fp32_half` for every
+   code). RTX 3090, Inkling layer 8, us per call: gate_up n1 34.8 -> 31.6,
+   down n1 24.9 -> 21.1, down n8 170 -> 132; decode 114.2 -> 117.5 tok/s.
 3. `vec_dot_nvfp4_q8_1` maps 8 codes at a time to doubled E2M1 int8 values
    with `__byte_perm` (`get_int2_from_table_16`, table `kvalues_mxfp4`),
    takes four `__dp4a` against the matching half of a q8_1 block, and scales
@@ -85,7 +100,7 @@ Otherwise the op runs its Triton kernel. NVFP4 is in the sets of
 | `vllm_gguf_plugin/csrc/gguf/ggml-common.h` | `block_nvfp4`, `QK_NVFP4`, `QK_NVFP4_SUB`, `QR_NVFP4`, `QI_NVFP4`, `kvalues_mxfp4` (copied from `llamacpp/ggml-common.h`) |
 | `vllm_gguf_plugin/csrc/gguf/vecdotq.cuh` | `VDR_NVFP4_Q8_1_MMVQ`, `get_int2_from_table_16`, `nvfp4_ue4m3_to_fp32_half`, `vec_dot_nvfp4_q8_1` (from `llamacpp/vecdotq.cuh` / `common.cuh`) |
 | `vllm_gguf_plugin/csrc/gguf/mmvq.cuh` | `mul_mat_vec_nvfp4_q8_1_cuda` |
-| `vllm_gguf_plugin/csrc/gguf/moe_vec.cuh` | `moe_vec_nvfp4_q8_1_cuda` |
+| `vllm_gguf_plugin/csrc/gguf/moe_vec.cuh` | `moe_vec_nvfp4` (lane per sub-block), `moe_vec_nvfp4_q8_1_cuda` (rows per warp by row length) |
 | `vllm_gguf_plugin/csrc/gguf/gguf_kernel.cu` | type 40 cases in `ggml_mul_mat_vec_a8`, `ggml_moe_a8_vec` |
 | `vllm_gguf_plugin/ops.py` | `CUDA_OP_QUANT_TYPES`, `_cuda_kernel_available` |
 | `vllm_gguf_plugin/quantization/utils.py` | `FP4_QUANT_TYPES`, `MMVQ_QUANT_TYPES` (now with NVFP4), `MOE_VEC_QUANT_TYPES` |
@@ -93,6 +108,7 @@ Otherwise the op runs its Triton kernel. NVFP4 is in the sets of
 | `vllm_gguf_plugin/quantization/nvfp4.py` | torch reference decoder |
 | `vllm_gguf_plugin/triton/{dequantize,fused_moe}/fp4_quant/nvfp4.py` | Triton dequantize and grouped MoE (prefill) |
 | `tests/test_nvfp4_cuda.py` | GPU: CUDA MMVQ / MoE vs `dequantize_nvfp4` with q8_1-rounded activations (tight) and unrounded (loose), special scale codes, vs the Triton kernel, `_fused_moe_gguf` with expert scales, SITU and top-k 8 on both sides of the 64-token switch |
+| `tests/test_moe_mma_nvfp4.py` | GPU: NVFP4 on the MMA MoE path vs dequantized experts (fp32), vs vec, with a down projection that is not whole MMQ steps, expert scales on mma and vec; selection |
 | `tests/test_nvfp4_dispatch.py` | CPU: per-op CUDA type sets, `select_moe_kernel`, which op `_fused_moe_gguf` and `_fused_mul_mat_gguf` call |
 | `tests/test_nvfp4_cuda_tables.py` | CPU: the header copies match the vendored header and the torch decoder |
 

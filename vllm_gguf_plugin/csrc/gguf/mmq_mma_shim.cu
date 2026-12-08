@@ -111,6 +111,7 @@ extern "C" int64_t ggml_blck_size(enum ggml_type type) {
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ4_XS: return QK_K;
         case GGML_TYPE_IQ4_NL: return QK4_NL;
+        case GGML_TYPE_NVFP4: return QK_NVFP4;
         default:
             GGML_ABORT("ggml_blck_size: unsupported type %d", (int) type);
     }

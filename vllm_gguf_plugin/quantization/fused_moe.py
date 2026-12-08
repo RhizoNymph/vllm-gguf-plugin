@@ -21,7 +21,13 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from .. import ops
 from .moe_expert_spec import GGUFMoEExpertSpec
 from .moe_kernels import mask_padded_slots as _mask_padded_slots  # noqa: F401
-from .moe_kernels import has_mma_tail, pad_for_mma, run_gguf_moe, select_moe_kernel
+from .moe_kernels import (
+    grouped_vec_available,
+    has_mma_tail,
+    pad_for_mma,
+    run_gguf_moe,
+    select_moe_kernel,
+)
 from .params import (
     GGUFUninitializedWeightParameter,
     GGUFUninitializedWeightTypeParameter,
@@ -69,6 +75,7 @@ def _fused_moe_gguf(
         mma_available=_moe_mma_available(weight_type, weight_type2, x.device)
         and has_mma_tail(w1, weight_type)
         and has_mma_tail(w2, weight_type2),
+        grouped_vec=grouped_vec_available(weight_type, weight_type2),
     )
     return run_gguf_moe(
         kernel,

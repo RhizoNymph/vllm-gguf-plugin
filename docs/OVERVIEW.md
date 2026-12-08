@@ -142,7 +142,9 @@ Features Index:
       With VLLM_GGUF_MMA_MMQ=1, dense Q6_K/Q8_0 GEMMs of 2..31 rows go to the
       tensor-core MMQ (flat cost) instead of mmvq (cost per row), from 2 rows
       for weights >= 4 MiB; weights whose rows are not whole 256-value MMA
-      steps stay on the DP4A MMQ.
+      steps stay on the DP4A MMQ. With VLLM_GGUF_MMVQ_IL=1, Q6_K batches of
+      1..8 rows take an mmvq on token-interleaved activations that decodes each
+      weight block once (beats both mmvq and the MMA).
     entry_points:
       - vllm_gguf_plugin.quantization.linear._fused_mul_mat_gguf
       - vllm_gguf_plugin.quantization.linear._mmvq_max_rows

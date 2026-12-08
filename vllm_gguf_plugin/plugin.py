@@ -183,6 +183,21 @@ def _patch_engine_args() -> None:
             configured_model = configured_model or self.speculative_config.get("model")
 
         gguf_model = self.model_weights
+        # A standalone MTP head GGUF (``"model": "<head>.gguf"``) has no HF
+        # config of its own either: build the draft config exactly like the
+        # in-file block's (from the target's config source), then point its
+        # weights at the head.
+        spec = self.speculative_config
+        mtp_head = None
+        if (
+            spec is not None
+            and spec.get("method") == "mtp"
+            and _is_gguf_reference(spec.get("model"))
+            and _is_gguf_reference(gguf_model)
+        ):
+            mtp_head = spec["model"]
+            configured_model = None
+            self.speculative_config = {k: v for k, v in spec.items() if k != "model"}
         # An MTP draft defaults to the target's ``model_weights`` (the .gguf),
         # whose metadata cannot always supply the HF config. Build the draft
         # config from the target's config source (``model``) instead and
@@ -201,13 +216,14 @@ def _patch_engine_args() -> None:
         finally:
             if hide_weights:
                 target_model_config.model_weights = gguf_model
+            self.speculative_config = spec
         if (
             config is not None
             and config.method == "mtp"
             and configured_model is None
             and _is_gguf_reference(gguf_model)
         ):
-            config.draft_model_config.model_weights = gguf_model
+            config.draft_model_config.model_weights = mtp_head or gguf_model
         return config
 
     EngineArgs.create_speculative_config = create_speculative_config

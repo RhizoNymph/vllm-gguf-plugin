@@ -189,9 +189,44 @@ returns architecture `Qwen4ExpMTP`.
 Measured (2x 3090, PP=2): k=1 accepts 75%, k=2 60% (best: +45% single-stream
 decode), k=3 is slower than k=2.
 
+### MTP draft from a standalone head GGUF
+
+Qwen3.8-Flash-Next's GGUFs carry no MTP block; unsloth ships it separately
+(`MTP/mtp-Qwen3.8-Flash-Next-shared-{Q4_K_M,Q8_0,BF16}.gguf`): `blk.48.*` only,
+`qwen4exp.block_count` 49, `nextn_predict_layers` 1,
+`nextn_shared_target_tensors` true (token embedding and output borrowed from
+the target), and no `qwen4exp.ple.*` keys.
+
+`--speculative-config '{"method":"mtp","model":"<head>.gguf",
+"num_speculative_tokens":2}'`:
+
+* **Config.** `plugin.py`'s `create_speculative_config` sees an MTP method
+  with a GGUF `model` while the target is a GGUF: it builds the draft config
+  exactly like the in-file case (drops `model` for the call, hides the target
+  weights so the config comes from the target's config source) and then sets
+  the draft's `model_weights` to the head.
+* **Files.** `BaseGGUFWeightsAdapter.shares_target_tensors(files)` (False by
+  default) is True for `Qwen4ExpMtpGGUFAdapter` when the head's metadata sets
+  `nextn_shared_target_tensors`. `GGUFModelLoader._prepare_adapter` then
+  appends the target's backbone shards (resolved from
+  `vllm_config.model_config`, the same way the target resolved them on this
+  rank) after the head; a shared head loaded without a target is an error.
+  Metadata still comes from the head (primary backbone), so `block_count` 49
+  picks `blk.48.`; `qwen4exp_mtp_name_map` maps that block plus the target's
+  `token_embd` and skips every other target tensor (unread). `output.weight`
+  is present, so `tie_word_embeddings` stays False and the LM head is shared.
+* **Validation.** `validate_qwen4exp_config(..., check_ple=False)` for a
+  shared head: it has no PLE metadata, and the draft runs without PLE.
+
+Measured (3x RTX 3090, PP=3, the Q4_K_M head on the last stage): acceptance
+per position ~0.7 / ~0.45 at k=2 on prose, higher on code/JSON; single stream
+80 -> 97-103 tok/s, fixed prose/code/JSON prompts 80 -> 105/122/129.
+
 Fixtures: `tests/fixtures/qwen4_moe/` (UD-Q4_K_XL headers of both shards,
 repo `config.json`, HF checkpoint names/shapes); tests in
-`tests/test_qwen4_moe_adapter.py` and `tests/test_qwen4_moe_mtp_adapter.py`.
+`tests/test_qwen4_moe_adapter.py`, `tests/test_qwen4_moe_mtp_adapter.py` and
+`tests/test_qwen4exp_mtp_head.py` (shared flag, PLE-less validation, name map
+over head + target names, the loader appending target shards).
 
 ## Storage decisions
 

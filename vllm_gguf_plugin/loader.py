@@ -173,10 +173,26 @@ class GGUFModelLoader(BaseModelLoader):
         )
 
     def _prepare_adapter(
-        self, model_config: ModelConfig
+        self,
+        model_config: ModelConfig,
+        target_model_config: ModelConfig | None = None,
     ) -> tuple[BaseGGUFWeightsAdapter, GGUFLoadPlan]:
         files = self._prepare_model_files(model_config)
         adapter = get_weights_adapter(model_config.hf_config)
+        if adapter.shares_target_tensors(files):
+            # A draft head that borrows tensors from its target: read them
+            # from the target's shards (tensors the name map leaves out are
+            # skipped without being read).
+            if target_model_config is None or target_model_config is model_config:
+                raise ValueError(
+                    f"{files.primary_backbone} shares tensors with its target "
+                    "model and can only be loaded as that model's draft"
+                )
+            target_files = self._prepare_model_files(target_model_config)
+            files = GGUFModelFiles(
+                backbone=(*files.backbone, *target_files.backbone),
+                mm_proj=files.mm_proj,
+            )
         model_config.hf_config = adapter.patch_hf_config(
             files,
             model_config.hf_config,
@@ -221,7 +237,9 @@ class GGUFModelLoader(BaseModelLoader):
         self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
     ) -> nn.Module:
         device_config = vllm_config.device_config
-        adapter, plan = self._prepare_adapter(model_config)
+        adapter, plan = self._prepare_adapter(
+            model_config, target_model_config=vllm_config.model_config
+        )
         logger.debug("GGUF unquantized modules: %s", plan.unquantized_modules)
         vllm_config.quant_config = cast(GGUFConfig, vllm_config.quant_config)
         vllm_config.quant_config.unquantized_modules.extend(plan.unquantized_modules)

@@ -92,6 +92,10 @@ MMA_MIN_ROUTES_PER_EXPERT_FP4 = 2.4
 #: turns it off (read once by the extension, so read here once too).
 GROUPED_VEC_TYPES = frozenset({18, 20, 22})  # IQ3_XXS, IQ4_NL, IQ2_S
 GROUPED_VEC_ENABLED = os.environ.get("VLLM_GGUF_MOE_VEC_GROUPED", "1") != "0"
+#: The vec path's elementwise epilogue (scale, SiLU/SiTU, router weighting,
+#: top-k sum) as two fused launches; VLLM_GGUF_MOE_VEC_FUSED=0 restores the
+#: unfused torch ops.
+FUSED_VEC_EPILOGUE = os.environ.get("VLLM_GGUF_MOE_VEC_FUSED", "1") != "0"
 
 
 def grouped_vec_available(w13_type: int, w2_type: int) -> bool:
@@ -378,6 +382,45 @@ def _vec(x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act):
     return _reduce_slots(out, topk_weights, num_tokens, top_k)
 
 
+#: Activations the fused vec epilogue implements (moe_epilogue.gated_act_rows).
+_FUSED_VEC_ACTS = {"silu": 0, "situ": 1}
+
+
+def _fused_vec_activation(
+    activation: str,
+    clamp_limit: float | None,
+    swiglu_alpha: float | None,
+    swiglu_beta: float | None,
+) -> int | None:
+    """The fused epilogue's activation kind, or None when it does not apply."""
+    if clamp_limit is not None or swiglu_alpha is not None or swiglu_beta is not None:
+        return None
+    return _FUSED_VEC_ACTS.get(activation)
+
+
+def _vec_fused(
+    x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act_kind,
+    situ_beta, situ_linear_beta, w13_scale, w2_scale,
+):
+    """The vec path with its elementwise work in two fused launches
+    (``triton/moe_epilogue.py``): no padded-slot masking, no separate scale
+    gathers, activation, router weighting or top-k sum. Padded slots (expert
+    id < 0) give zero rows in ``moe_vec_q`` and are skipped by the sum; the
+    grouped vec kernel (some i-quants) needs valid ids, so they are clamped
+    for it."""
+    from ..triton.moe_epilogue import gated_act_rows, weighted_route_sum
+
+    num_tokens = x.shape[0]
+    top_k = topk_ids.shape[1]
+    ids = topk_ids
+    if GROUPED_VEC_ENABLED and {int(w13_type), int(w2_type)} & GROUPED_VEC_TYPES:
+        ids = topk_ids.clamp_min(0)
+    gate_up = ops.ggml_moe_a8_vec(x, w13, ids, top_k, w13_type, w13.shape[1], num_tokens)
+    h = gated_act_rows(gate_up, topk_ids, w13_scale, act_kind, situ_beta or 1.0, situ_linear_beta)
+    y = ops.ggml_moe_a8_vec(h, w2, ids, 1, w2_type, w2.shape[1], num_tokens * top_k)
+    return weighted_route_sum(y, topk_weights, topk_ids, w2_scale)
+
+
 def _naive(x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act):
     from . import fused_mul_mat_gguf as fused_mul_mat_gguf_op
 
@@ -430,6 +473,18 @@ def run_gguf_moe(
     gate/up rows before the activation, the down rows (through the routing
     weight) before the top-k sum.
     """
+    act_kind = _fused_vec_activation(activation, clamp_limit, swiglu_alpha, swiglu_beta)
+    if (
+        kernel == GGUFMoEKernel.VEC
+        and FUSED_VEC_EPILOGUE
+        and x.is_cuda
+        and act_kind is not None
+        and topk_ids.dtype == torch.int32
+    ):
+        return _vec_fused(
+            x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act_kind,
+            situ_beta, situ_linear_beta, w13_scale, w2_scale,
+        )
     act = make_activation(
         activation, clamp_limit, swiglu_alpha, swiglu_beta, situ_beta, situ_linear_beta
     )

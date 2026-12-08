@@ -200,6 +200,26 @@ def _shard_types(layer: torch.nn.Module) -> dict[int | str, int]:
     }
 
 
+def _flat_shard_groups(
+    layout: dict[int | str, tuple[int, int, int, torch.dtype]],
+    types: dict[int | str, int],
+) -> list[tuple[int, int, int, torch.dtype, int]]:
+    """Runs of consecutive flat shards with one ggml type, row width and dtype
+    that sit back to back in the buffer, as ``(start, rows, cols, dtype,
+    type)``: each run is one ``[rows, cols]`` matrix, so one GEMM (one
+    activation quantization) serves all of its shards."""
+    groups: list[tuple[int, int, int, torch.dtype, int]] = []
+    for idx, (start, rows, cols, dtype) in layout.items():
+        if groups:
+            g_start, g_rows, g_cols, g_dtype, g_type = groups[-1]
+            g_end = g_start + g_rows * g_cols * torch.empty((), dtype=g_dtype).element_size()
+            if (g_type, g_cols, g_dtype) == (types[idx], cols, dtype) and g_end == start:
+                groups[-1] = (g_start, g_rows + rows, g_cols, g_dtype, g_type)
+                continue
+        groups.append((start, rows, cols, dtype, types[idx]))
+    return groups
+
+
 def _flat_shard(
     weight: torch.Tensor, entry: tuple[int, int, int, torch.dtype]
 ) -> torch.Tensor:
@@ -414,7 +434,13 @@ class GGUFLinearMethod(LinearMethodBase):
         flat_param.shard_id_map = dict(weight.shard_id_map)
         if hasattr(weight, "ignore_warning"):
             flat_param.ignore_warning = weight.ignore_warning
-        set_weight_attrs(flat_param, {"flat_shard_layout": layout})
+        set_weight_attrs(
+            flat_param,
+            {
+                "flat_shard_layout": layout,
+                "flat_shard_groups": _flat_shard_groups(layout, _shard_types(layer)),
+            },
+        )
         weight.data_container.clear()
         weight.shard_id.clear()
         weight.shard_id_map.clear()
@@ -436,18 +462,13 @@ class GGUFLinearMethod(LinearMethodBase):
         lead_shape = x.shape[:-1]
         x = x.reshape(-1, x.shape[-1])
 
-        layout = getattr(layer.weight, "flat_shard_layout", None)
-        if layout is not None:
-            types = _shard_types(layer)
-            out = torch.cat(
-                [
-                    fused_mul_mat_gguf_op(
-                        x, _flat_shard(layer.weight, layout[idx]), types[idx]
-                    )
-                    for idx in layout
-                ],
-                dim=1,
-            )
+        groups = getattr(layer.weight, "flat_shard_groups", None)
+        if groups is not None:
+            parts = [
+                fused_mul_mat_gguf_op(x, _flat_shard(layer.weight, group[:4]), group[4])
+                for group in groups
+            ]
+            out = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
             if bias is not None:
                 out.add_(bias)
             return out.view(*lead_shape, -1)

@@ -75,10 +75,17 @@ Otherwise the op runs its Triton kernel. NVFP4 is in the sets of
 
 1. `quantize_row_q8_1_cuda` quantizes the activations to q8_1 (int8 per 32
    values, scale and sum as `half2`), rows padded to 512 values.
-2. `mul_mat_vec_q` / `moe_vec_q` (one warp per output row; for MoE, grid z
-   = token x top-k slot, the expert read from `topk_ids`) iterate the row's
+2. `mul_mat_vec_q` (dense; one warp per output row) iterates the row's
    NVFP4 blocks with `qk = 64`, `qi = QI_NVFP4 = 8`, `vdr = 4`: two threads
-   per block, each covering two 16-value sub-blocks.
+   per block, each covering two 16-value sub-blocks. The MoE kernel
+   `moe_vec_nvfp4` (grid z = token x top-k slot, expert from `topk_ids`)
+   gives each lane one 16-value sub-block and lays the sub-blocks of 2 or 4
+   rows over the warp so every iteration is full (rows of 36 / 18 blocks
+   left the generic layout's last iteration partly idle); the E2M1 table is
+   in immediates and the UE4M3 decode is built from bits
+   (`nvfp4_ue4m3_half_bits`, equal to `nvfp4_ue4m3_to_fp32_half` for every
+   code). RTX 3090, Inkling layer 8, us per call: gate_up n1 34.8 -> 31.6,
+   down n1 24.9 -> 21.1, down n8 170 -> 132; decode 114.2 -> 117.5 tok/s.
 3. `vec_dot_nvfp4_q8_1` maps 8 codes at a time to doubled E2M1 int8 values
    with `__byte_perm` (`get_int2_from_table_16`, table `kvalues_mxfp4`),
    takes four `__dp4a` against the matching half of a q8_1 block, and scales
@@ -93,7 +100,7 @@ Otherwise the op runs its Triton kernel. NVFP4 is in the sets of
 | `vllm_gguf_plugin/csrc/gguf/ggml-common.h` | `block_nvfp4`, `QK_NVFP4`, `QK_NVFP4_SUB`, `QR_NVFP4`, `QI_NVFP4`, `kvalues_mxfp4` (copied from `llamacpp/ggml-common.h`) |
 | `vllm_gguf_plugin/csrc/gguf/vecdotq.cuh` | `VDR_NVFP4_Q8_1_MMVQ`, `get_int2_from_table_16`, `nvfp4_ue4m3_to_fp32_half`, `vec_dot_nvfp4_q8_1` (from `llamacpp/vecdotq.cuh` / `common.cuh`) |
 | `vllm_gguf_plugin/csrc/gguf/mmvq.cuh` | `mul_mat_vec_nvfp4_q8_1_cuda` |
-| `vllm_gguf_plugin/csrc/gguf/moe_vec.cuh` | `moe_vec_nvfp4_q8_1_cuda` |
+| `vllm_gguf_plugin/csrc/gguf/moe_vec.cuh` | `moe_vec_nvfp4` (lane per sub-block), `moe_vec_nvfp4_q8_1_cuda` (rows per warp by row length) |
 | `vllm_gguf_plugin/csrc/gguf/gguf_kernel.cu` | type 40 cases in `ggml_mul_mat_vec_a8`, `ggml_moe_a8_vec` |
 | `vllm_gguf_plugin/ops.py` | `CUDA_OP_QUANT_TYPES`, `_cuda_kernel_available` |
 | `vllm_gguf_plugin/quantization/utils.py` | `FP4_QUANT_TYPES`, `MMVQ_QUANT_TYPES` (now with NVFP4), `MOE_VEC_QUANT_TYPES` |

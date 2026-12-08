@@ -41,6 +41,14 @@ constexpr ggml_type kSupported[] = {
     GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
 };
 
+// The MoE kernels serve these on top of kSupported. Mirrors the
+// DECL_MMQ_MOE_CASE instances in moe_mma_instances/ (the dense path has no
+// i-quant instances; its callers only send MMQ_QUANT_TYPES).
+constexpr ggml_type kSupportedMoeOnly[] = {
+    GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS,
+    GGML_TYPE_IQ3_S,   GGML_TYPE_IQ1_S,  GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS,
+};
+
 template <typename dst_t>
 __global__ void convert_from_f32(const float * __restrict__ src,
                                  dst_t * __restrict__ dst, int64_t n) {
@@ -193,6 +201,14 @@ void dispatch_type_moe(ggml_backend_cuda_context & ctx, const mmq_args & args,
         case GGML_TYPE_Q4_K: mul_mat_q_moe_case<GGML_TYPE_Q4_K>(ctx, args, mmq_x_target, stream); break;
         case GGML_TYPE_Q5_K: mul_mat_q_moe_case<GGML_TYPE_Q5_K>(ctx, args, mmq_x_target, stream); break;
         case GGML_TYPE_Q6_K: mul_mat_q_moe_case<GGML_TYPE_Q6_K>(ctx, args, mmq_x_target, stream); break;
+        case GGML_TYPE_IQ2_XXS: mul_mat_q_moe_case<GGML_TYPE_IQ2_XXS>(ctx, args, mmq_x_target, stream); break;
+        case GGML_TYPE_IQ2_XS: mul_mat_q_moe_case<GGML_TYPE_IQ2_XS>(ctx, args, mmq_x_target, stream); break;
+        case GGML_TYPE_IQ2_S: mul_mat_q_moe_case<GGML_TYPE_IQ2_S>(ctx, args, mmq_x_target, stream); break;
+        case GGML_TYPE_IQ3_XXS: mul_mat_q_moe_case<GGML_TYPE_IQ3_XXS>(ctx, args, mmq_x_target, stream); break;
+        case GGML_TYPE_IQ3_S: mul_mat_q_moe_case<GGML_TYPE_IQ3_S>(ctx, args, mmq_x_target, stream); break;
+        case GGML_TYPE_IQ1_S: mul_mat_q_moe_case<GGML_TYPE_IQ1_S>(ctx, args, mmq_x_target, stream); break;
+        case GGML_TYPE_IQ4_NL: mul_mat_q_moe_case<GGML_TYPE_IQ4_NL>(ctx, args, mmq_x_target, stream); break;
+        case GGML_TYPE_IQ4_XS: mul_mat_q_moe_case<GGML_TYPE_IQ4_XS>(ctx, args, mmq_x_target, stream); break;
         default: GGML_ABORT("unsupported ggml type for MMA MMQ: %d", (int) args.type_x);
     }
 }
@@ -208,6 +224,21 @@ bool supported(int ggml_type_id, int device) {
         return false;
     }
     for (ggml_type t : kSupported) {
+        if ((int) t == ggml_type_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool supported_moe(int ggml_type_id, int device) {
+    if (supported(ggml_type_id, device)) {
+        return true;
+    }
+    if (!turing_mma_available(ggml_cuda_info().devices[device].cc)) {
+        return false;
+    }
+    for (ggml_type t : kSupportedMoeOnly) {
         if ((int) t == ggml_type_id) {
             return true;
         }

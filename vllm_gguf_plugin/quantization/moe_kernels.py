@@ -9,8 +9,8 @@ VEC                one per routed (token, slot): ggml ``moe_a8_vec``
 MMQ                one per block of tokens routed to it: ggml ``moe_a8``
                    (standard and K quants; CUDA MMQ or the Triton kernels)
 MMA                one per tile of up to 128 routes: llama.cpp's tensor-core
-                   MMQ with expert ids (``ggml_moe_mma``; standard and K
-                   quants on sm_75+)
+                   MMQ with expert ids (``ggml_moe_mma``; standard, K and
+                   i-quants on sm_75+)
 DEQUANT_GROUPED    one: dequantize per expert chunk, then vLLM's Triton
                    grouped GEMM (see ``moe_grouped``)
 NAIVE              per token, unquantized fallback
@@ -23,6 +23,7 @@ path moves all ``num_experts`` (at copy-engine bandwidth).
 
 from __future__ import annotations
 
+import os
 from enum import StrEnum
 
 import torch
@@ -35,7 +36,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
 
 from .. import ops
 from .moe_grouped import dequant_grouped_moe
-from .utils import MMQ_QUANT_TYPES, MMVQ_QUANT_TYPES, logger
+from .utils import IMATRIX_QUANT_TYPES, MMQ_QUANT_TYPES, MMVQ_QUANT_TYPES, logger
 
 #: Host-resident experts use the grouped path once ``tokens * top_k`` reaches
 #: this many routes per expert (the vec kernel then moves at least as many
@@ -61,6 +62,30 @@ MMQ_GROUPED_ROUTES_PER_EXPERT = 24.0
 #: 16 tokens vec 0.42-0.49 / mma 0.50-0.54, 24 tokens vec 0.62-0.72 /
 #: mma 0.63-0.68, 32 tokens vec 0.84-0.95 / mma 0.69-0.77.
 MMA_MIN_ROUTES_PER_EXPERT = 0.75
+#: ...and for i-quant experts from this many: their tile loaders decode
+#: grid lookups, so the tensor-core path pays more per tile. Measured on
+#: Qwen3.8-Flash-Next layer 5 (IQ2_S gate/up, IQ4_NL down, 512 experts,
+#: top-10): vec 2.97 / mma 3.14 ms at 64 tokens, 4.56 / 3.79 at 96.
+MMA_MIN_ROUTES_PER_EXPERT_IQ = 1.4
+#: With the grouped vec kernel serving both expert types (IQ2_S, IQ3_XXS,
+#: IQ4_NL; csrc/gguf/moe_vec.cuh ``moe_vec_grouped``: each weight block is
+#: decoded once for all routes to its expert), vec stays ahead of the
+#: tensor-core path to about 3 routes per expert. Same layers, ms per layer
+#: call: layer 5 (IQ2_S/IQ4_NL) vec 2.09 / mma 3.32 at 96 tokens, 2.76 / 3.72
+#: at 128, 4.17 / 4.20 at 192; layer 20 (IQ3_XXS/IQ4_NL) 2.89 / 3.53 at 128,
+#: 4.32 / 4.02 at 192.
+MMA_MIN_ROUTES_PER_EXPERT_IQ_GROUPED = 3.0
+#: Expert types the grouped vec kernel serves; VLLM_GGUF_MOE_VEC_GROUPED=0
+#: turns it off (read once by the extension, so read here once too).
+GROUPED_VEC_TYPES = frozenset({18, 20, 22})  # IQ3_XXS, IQ4_NL, IQ2_S
+GROUPED_VEC_ENABLED = os.environ.get("VLLM_GGUF_MOE_VEC_GROUPED", "1") != "0"
+
+
+def grouped_vec_available(w13_type: int, w2_type: int) -> bool:
+    """Whether the grouped vec kernel serves both expert types."""
+    return GROUPED_VEC_ENABLED and {int(w13_type), int(w2_type)} <= GROUPED_VEC_TYPES
+
+
 #: ...up to this many, where dequantizing every expert once pays off: same
 #: layers, 4096 tokens (128 routes/expert) mma 5.6-5.9 / grouped 6.0-6.1,
 #: 5120 (160) mma 6.8-7.3 / grouped 7.0, 6144 (192) mma 7.6-8.1 / grouped
@@ -89,11 +114,13 @@ def select_moe_kernel(
     host_resident: bool,
     max_weight_bytes: int = 0,
     mma_available: bool = False,
+    grouped_vec: bool = False,
 ) -> GGUFMoEKernel:
     """Pick the kernel path; ``max_weight_bytes`` is the larger of the two
     stacked expert tensors' sizes, ``mma_available`` whether the tensor-core
     MoE kernels serve both expert types on this device
-    (``ops.ggml_moe_mma_available``)."""
+    (``ops.ggml_moe_mma_available``), ``grouped_vec`` whether the grouped vec
+    kernel serves both (``grouped_vec_available``)."""
     types = {int(w13_type), int(w2_type)}
     if not types <= {int(t) for t in MMVQ_QUANT_TYPES}:
         return GGUFMoEKernel.NAIVE
@@ -105,7 +132,13 @@ def select_moe_kernel(
     if mma_available:
         if routes_per_expert >= MMA_GROUPED_ROUTES_PER_EXPERT:
             return GGUFMoEKernel.DEQUANT_GROUPED
-        if routes_per_expert >= MMA_MIN_ROUTES_PER_EXPERT:
+        if grouped_vec:
+            mma_min = MMA_MIN_ROUTES_PER_EXPERT_IQ_GROUPED
+        elif types & {int(t) for t in IMATRIX_QUANT_TYPES}:
+            mma_min = MMA_MIN_ROUTES_PER_EXPERT_IQ
+        else:
+            mma_min = MMA_MIN_ROUTES_PER_EXPERT
+        if routes_per_expert >= mma_min:
             return GGUFMoEKernel.MMA
         return GGUFMoEKernel.VEC
     if types <= {int(t) for t in MMQ_QUANT_TYPES} and num_tokens > MMQ_MIN_TOKENS:
@@ -213,6 +246,49 @@ def _mmq(x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act):
 #: indexes its output and quantized activations with 32-bit offsets
 #: (``routes * max(rows, K)`` must stay below 2**31).
 MMA_MAX_CHUNK_TOKENS = 16384
+
+
+#: The MMA kernels walk K in steps of ``MMQ_ITER_K`` (256) values, so when a
+#: row is not a whole number of steps (Qwen3.8-Flash-Next's IQ4_NL/Q4_0 down
+#: projections: K = 640) every row's last step reads into the next row, where
+#: the zero-padded activations cancel it. The last row of the tensor reads
+#: past its end: llama.cpp pads every quantized tensor's allocation by the
+#: row size of ``MATRIX_ROW_PADDING - K % MATRIX_ROW_PADDING`` values and
+#: zeroes it. ``pad_for_mma`` gives a packed expert tensor the same tail.
+MATRIX_ROW_PADDING = 512
+
+
+def mma_tail_bytes(packed: torch.Tensor, ggml_type: int) -> int:
+    """Zeroed bytes the MMA kernels need after *packed*'s last row."""
+    from gguf import GGML_QUANT_SIZES, GGMLQuantizationType
+
+    block_size, block_bytes = GGML_QUANT_SIZES[GGMLQuantizationType(ggml_type)]
+    row = packed.shape[-1] // block_bytes * block_size
+    rem = row % MATRIX_ROW_PADDING
+    if rem == 0:
+        return 0
+    return (MATRIX_ROW_PADDING - rem) // block_size * block_bytes
+
+
+def has_mma_tail(packed: torch.Tensor, ggml_type: int) -> bool:
+    """Whether *packed*'s storage extends far enough past its last row."""
+    need = mma_tail_bytes(packed, ggml_type)
+    if need == 0:
+        return True
+    end = (packed.storage_offset() + packed.numel()) * packed.element_size()
+    return packed.untyped_storage().nbytes() - end >= need
+
+
+def pad_for_mma(packed: torch.Tensor, ggml_type: int) -> torch.Tensor:
+    """*packed* (contiguous uint8), copied into storage with a zeroed
+    ``mma_tail_bytes`` tail; returned unchanged when it already has one."""
+    if has_mma_tail(packed, ggml_type):
+        return packed
+    tail = mma_tail_bytes(packed, ggml_type)
+    flat = torch.empty(packed.numel() + tail, dtype=packed.dtype, device=packed.device)
+    flat[packed.numel():].zero_()
+    flat[: packed.numel()].copy_(packed.reshape(-1))
+    return flat[: packed.numel()].view(packed.shape)
 
 
 def _mma_chunk(x, w13, w2, topk_weights, topk_ids, w13_type, w2_type, act):

@@ -21,6 +21,11 @@ enum class DType : int { F32 = 0, F16 = 1, BF16 = 2 };
 // in which case the caller must keep using the legacy DP4A kernels.
 bool supported(int ggml_type_id, int device);
 
+// As supported(), for the MoE (expert-id) kernels, which additionally serve the
+// i-quants (IQ1_S..IQ4_XS): their tile loaders are upstream's and the q8_1
+// activation layout they need is the same D4/DS4 the quantizer already writes.
+bool supported_moe(int ggml_type_id, int device);
+
 // Bytes of scratch the q8_1 activation buffer needs for this shape.
 size_t quantized_activation_bytes(int64_t M, int64_t K, int device);
 

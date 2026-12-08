@@ -20,7 +20,10 @@ from .utils import get_gguf_moe_tensors, get_gguf_sample_tensors, seed_everythin
 
 QWEN4 = dict(top_k=8, num_experts=256)
 KQ = dict(w13_type=T.Q4_K, w2_type=T.Q5_K)
-MMA_TYPES = [T.Q2_K, T.Q3_K, T.Q4_K, T.Q5_K, T.Q6_K, T.Q4_0, T.Q5_0, T.Q8_0]
+MMA_IQ_TYPES = [
+    T.IQ1_S, T.IQ2_XXS, T.IQ2_XS, T.IQ2_S, T.IQ3_XXS, T.IQ3_S, T.IQ4_NL, T.IQ4_XS,
+]
+MMA_TYPES = [T.Q2_K, T.Q3_K, T.Q4_K, T.Q5_K, T.Q6_K, T.Q4_0, T.Q5_0, T.Q8_0, *MMA_IQ_TYPES]
 
 needs_mma = pytest.mark.skipif(
     not torch.cuda.is_available() or not ops.ggml_moe_mma_available(T.Q4_K),
@@ -304,3 +307,134 @@ def test_unzeroed_moe_outputs_are_fully_written(kernel):
         kernel, x, w13_q, w2_q, topk_weights, topk_ids, 12, 12, "silu"
     )
     assert torch.isfinite(out).all()
+
+
+# --- i-quants and rows that are not whole MMQ steps -------------------------
+
+
+@needs_mma
+@pytest.mark.parametrize("quant_type", MMA_IQ_TYPES)
+def test_mma_serves_i_quants(quant_type):
+    assert ops.ggml_moe_mma_available(quant_type)
+
+
+def test_i_quants_switch_to_mma_later_than_k_quants():
+    # Qwen3.8-Flash-Next: 512 experts, top-10, IQ2_S/IQ4_NL experts. Its
+    # largest captured decode batch (max_num_seqs 4 with a 2-token draft) is
+    # 12; vec beats mma up to ~70 tokens (1.4 routes per expert) on its layers.
+    shape = dict(top_k=10, num_experts=512, host_resident=False, mma_available=True)
+    iq = dict(w13_type=T.IQ2_S, w2_type=T.IQ4_NL)
+    for n in (1, 4, 8, 12, 71):
+        assert select_moe_kernel(n, **shape, **iq) == GGUFMoEKernel.VEC
+    assert select_moe_kernel(72, **shape, **iq) == GGUFMoEKernel.MMA
+    # One i-quant side is enough to move the switch (Q2_0 layers: IQ + Q4_0).
+    assert select_moe_kernel(60, **shape, w13_type=T.IQ2_S, w2_type=T.Q4_0) == GGUFMoEKernel.VEC
+    assert select_moe_kernel(60, **shape, w13_type=T.Q4_K, w2_type=T.Q5_K) == GGUFMoEKernel.MMA
+
+
+def _q4_blocks(rows, cols, rng):
+    """Random Q4_0/IQ4_NL bytes (both: fp16 d + 16 bytes of nibbles per 32)."""
+    import numpy as np
+
+    blocks = rows * cols // 32
+    d = (rng.random(blocks, dtype=np.float32) * 0.02 + 0.001).astype(np.float16)
+    qs = rng.integers(0, 256, size=(blocks, 16), dtype=np.uint8)
+    raw = np.concatenate([d.view(np.uint8).reshape(blocks, 2), qs], axis=1)
+    return raw.reshape(rows, cols // 32 * 18)
+
+
+@pytest.mark.parametrize(
+    "quant_type,cols,tail",
+    [(T.IQ4_NL, 640, 12 * 18), (T.Q4_0, 640, 12 * 18), (T.Q4_K, 512, 0),
+     (T.IQ4_NL, 1024, 0), (T.IQ2_S, 2560, 0)],
+)
+def test_mma_tail_bytes_follow_llama_cpp_row_padding(quant_type, cols, tail):
+    from gguf import GGML_QUANT_SIZES
+
+    from vllm_gguf_plugin.quantization.moe_kernels import mma_tail_bytes
+
+    block, size = GGML_QUANT_SIZES[quant_type]
+    packed = torch.empty(4, 8, cols // block * size, dtype=torch.uint8)
+    assert mma_tail_bytes(packed, quant_type) == tail
+
+
+def test_pad_for_mma_adds_a_zeroed_tail_once():
+    import numpy as np
+
+    from vllm_gguf_plugin.quantization.moe_kernels import has_mma_tail, pad_for_mma
+
+    raw = torch.from_numpy(_q4_blocks(3 * 16, 640, np.random.default_rng(0)))
+    packed = raw.reshape(3, 16, -1).contiguous()
+    assert not has_mma_tail(packed, T.IQ4_NL)
+    padded = pad_for_mma(packed, T.IQ4_NL)
+    assert has_mma_tail(padded, T.IQ4_NL)
+    assert padded.shape == packed.shape and torch.equal(padded, packed)
+    store = padded.untyped_storage()
+    storage = torch.empty(0, dtype=torch.uint8).set_(store, 0, (store.nbytes(),))
+    assert storage[packed.numel():].eq(0).all()
+    assert pad_for_mma(padded, T.IQ4_NL) is padded
+
+
+@needs_mma
+@pytest.mark.parametrize("w2_type", [T.IQ4_NL, T.Q4_0])
+@pytest.mark.parametrize("num_tokens", [40, 300, 2048])
+@torch.inference_mode()
+def test_mma_reads_no_further_than_the_padded_tail(w2_type, num_tokens):
+    """Flash-Next's down projection: K = 640 is 2.5 MMQ steps. With the tail from
+    pad_for_mma, poison (NaN scales) right after it never reaches the output."""
+    import numpy as np
+    from gguf import dequantize
+
+    from vllm_gguf_plugin.quantization.moe_kernels import mma_tail_bytes
+
+    seed_everything(0)
+    rng = np.random.default_rng(0)
+    experts, hidden, inter, top_k = 16, 1024, 640, 4
+    w13 = _q4_blocks(experts * 2 * inter, hidden, rng).reshape(experts, 2 * inter, -1)
+    w2 = _q4_blocks(experts * hidden, inter, rng).reshape(experts, hidden, -1)
+    w2_cuda = torch.from_numpy(w2).cuda()
+    tail = mma_tail_bytes(w2_cuda, w2_type)
+    assert tail > 0
+    buf = torch.full((w2_cuda.numel() + tail + 4096,), 0xFF, dtype=torch.uint8, device="cuda")
+    buf[w2_cuda.numel(): w2_cuda.numel() + tail] = 0
+    buf[: w2_cuda.numel()] = w2_cuda.reshape(-1)
+    w2_q = buf[: w2_cuda.numel()].view(w2_cuda.shape)
+    w13_q = torch.from_numpy(w13).cuda()
+
+    x = torch.rand((num_tokens, hidden), dtype=torch.bfloat16, device="cuda") - 0.5
+    topk_weights = torch.rand(num_tokens, top_k, device="cuda")
+    topk_ids = torch.randint(0, experts, (num_tokens, top_k), device="cuda", dtype=torch.int32)
+    topk_ids[0] = torch.arange(experts - top_k, experts, device="cuda")  # last expert used
+    out = run_gguf_moe(
+        GGUFMoEKernel.MMA, x, w13_q, w2_q, topk_weights, topk_ids, w2_type, w2_type, "silu"
+    )
+    assert torch.isfinite(out).all()
+    w13_f = torch.tensor(dequantize(w13, w2_type), device="cuda")
+    w2_f = torch.tensor(dequantize(w2, w2_type), device="cuda")
+    ref = _reference_moe(x, w13_f, w2_f, topk_weights, topk_ids)
+    rel = ((out.float() - ref).norm() / ref.norm()).item()
+    assert rel < 0.03, rel
+
+
+@needs_mma
+@torch.inference_mode()
+def test_process_weights_after_loading_pads_resident_experts():
+    import numpy as np
+
+    from vllm_gguf_plugin.quantization.fused_moe import GGUFMoEMethod
+    from vllm_gguf_plugin.quantization.moe_kernels import has_mma_tail
+
+    rng = np.random.default_rng(0)
+    layer = torch.nn.Module()
+    w13 = torch.from_numpy(_q4_blocks(4 * 1280, 2560, rng)).reshape(4, 1280, -1).cuda()
+    w2 = torch.from_numpy(_q4_blocks(4 * 2560, 640, rng)).reshape(4, 2560, -1).cuda()
+    for name, w in (("w13_weight", w13), ("w2_weight", w2)):
+        layer.register_parameter(name, torch.nn.Parameter(w.clone(), requires_grad=False))
+        wt = torch.nn.Parameter(torch.full((1,), int(T.IQ4_NL), dtype=torch.uint8), requires_grad=False)
+        wt.weight_type = int(T.IQ4_NL)
+        layer.register_parameter(f"{name}_type", wt)
+    method = object.__new__(GGUFMoEMethod)
+    method.process_weights_after_loading(layer)
+    assert has_mma_tail(layer.w2_weight, T.IQ4_NL)
+    assert torch.equal(layer.w2_weight, w2)
+    assert torch.equal(layer.w13_weight, w13)

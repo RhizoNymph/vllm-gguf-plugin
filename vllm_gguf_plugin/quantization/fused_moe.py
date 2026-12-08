@@ -21,7 +21,13 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from .. import ops
 from .moe_expert_spec import GGUFMoEExpertSpec
 from .moe_kernels import mask_padded_slots as _mask_padded_slots  # noqa: F401
-from .moe_kernels import run_gguf_moe, select_moe_kernel
+from .moe_kernels import (
+    grouped_vec_available,
+    has_mma_tail,
+    pad_for_mma,
+    run_gguf_moe,
+    select_moe_kernel,
+)
 from .params import (
     GGUFUninitializedWeightParameter,
     GGUFUninitializedWeightTypeParameter,
@@ -66,7 +72,10 @@ def _fused_moe_gguf(
         w2_type=weight_type2,
         host_resident=w1_host_resident or w2_host_resident,
         max_weight_bytes=max(w1.nbytes, w2.nbytes),
-        mma_available=_moe_mma_available(weight_type, weight_type2, x.device),
+        mma_available=_moe_mma_available(weight_type, weight_type2, x.device)
+        and has_mma_tail(w1, weight_type)
+        and has_mma_tail(w2, weight_type2),
+        grouped_vec=grouped_vec_available(weight_type, weight_type2),
     )
     return run_gguf_moe(
         kernel,
@@ -280,6 +289,26 @@ class GGUFMoEMethod(FusedMoEMethodBase):
             )
             set_weight_attrs(weight_type, extra_weight_attrs)
             layer.register_parameter(f"{name}_weight_type", weight_type)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        """Give device-resident experts the zeroed tail the MMA kernels read
+        past the last row (``pad_for_mma``); a no-op when K is a multiple of
+        512 values, and for host-resident (UVA) experts, which never take the
+        MMA path."""
+        for name in ("w13_weight", "w2_weight"):
+            param = getattr(layer, name, None)
+            weight_type = getattr(getattr(layer, f"{name}_type", None), "weight_type", 0)
+            if (
+                not isinstance(param, torch.Tensor)
+                or param.device.type != "cuda"
+                or _is_host_resident(param)
+                or not weight_type
+                or not _moe_mma_available(weight_type, weight_type, param.device)
+            ):
+                continue
+            padded = pad_for_mma(param.data, weight_type)
+            if padded is not param.data:
+                param.data = padded
 
     def get_fused_moe_quant_config(
         self, layer: torch.nn.Module

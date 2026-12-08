@@ -4,8 +4,8 @@
 
 - A GGUF fused-MoE kernel path (`GGUFMoEKernel.MMA`) for device-resident
   experts in the standard and K quants (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K..Q6_K)
-  and the i-quants (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL,
-  IQ4_XS) on sm_75+ GPUs, built on the vendored llama.cpp tensor-core MMQ
+  the i-quants (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL,
+  IQ4_XS) and NVFP4 on sm_75+ GPUs, built on the vendored llama.cpp tensor-core MMQ
   kernel and its `mul_mat_id` (expert ids) mode.
 - The zeroed tail after the last expert row that the MMA kernels read when a
   row is not a whole number of 256-value MMQ steps (`pad_for_mma`).
@@ -98,8 +98,13 @@ row size of `512 - K % 512` values and zeroes it; `pad_for_mma` does the same
 for a packed expert tensor (copy into storage with a zeroed tail, returned
 unchanged when the storage already has one) and
 `GGUFMoEMethod.process_weights_after_loading` applies it to device-resident
-experts. i-quants use the q8_1 D4 layout (IQ1_S: DS4), which the quantizer
-already writes.
+experts. i-quants and NVFP4 use the q8_1 D4 layout (IQ1_S: DS4), which the
+quantizer already writes. Inkling 2 Mini's NVFP4 down projections (K = 1152)
+get the tail.
+
+NVFP4 (Inkling 2 Mini, layers 0-19, 128 experts top-8, RTX 3090): replacing
+the Triton grouped kernel (34 ms per call at 503 tokens, 93% of prefill)
+took end-to-end prefill from 160 to ~1450 tok/s at 2.7k-29k tokens.
 
 Measured on Qwen3.8-Flash-Next layer 5 (IQ2_S gate/up, IQ4_NL down, RTX 3090,
 ms per layer call): 512 tokens vec 24.9 / MMA 5.9 / grouped 16.1; 2048 tokens
@@ -129,7 +134,7 @@ error on Qwen4 Q4_K/Q5_K experts: 1.2-1.6% -> 0.53% (mmvq 0.56%).
 | `vllm_gguf_plugin/csrc/gguf/mmq_mma_quantize.cu` | q8_1 MMQ-layout quantizer: row loaders (plain dtype, fp32 silu_and_mul), optional `ids / div` gather, quantized-value sums |
 | `vllm_gguf_plugin/csrc/gguf/moe_mma_case.cuh` | `mul_mat_q_moe_case<type>(args, mmq_x_target)` |
 | `vllm_gguf_plugin/csrc/gguf/moe_mma_instances/*.cu` | one explicit instance per type (parallel compile), i-quants included |
-| `vllm_gguf_plugin/csrc/gguf/mmq_mma.cu` (`supported_moe`, `kSupportedMoeOnly`) | types the MoE kernels serve: the dense set plus the i-quants |
+| `vllm_gguf_plugin/csrc/gguf/mmq_mma.cu` (`supported_moe`, `kSupportedMoeOnly`) | types the MoE kernels serve: the dense set plus the i-quants and NVFP4 |
 | `vllm_gguf_plugin/csrc/gguf/mmq_mma_shim.cu` | stream-k fixup pool, now preallocated at its maximum size |
 | `tests/test_moe_vec_threshold.py` | grouped-vec types and the 3-routes-per-expert switch |
 | `tests/test_moe_mma.py` | selection (incl. the i-quant threshold), routing layout, numerics vs fp32 reference (K and i-quants), fused silu, padding, chunking, CUDA-graph replay, unzeroed outputs fully written, `mma_tail_bytes` / `pad_for_mma` / the loading hook, a poisoned tail past a 640-wide row never reaching the output |

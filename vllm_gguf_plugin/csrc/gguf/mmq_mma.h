@@ -22,8 +22,8 @@ enum class DType : int { F32 = 0, F16 = 1, BF16 = 2 };
 bool supported(int ggml_type_id, int device);
 
 // As supported(), for the MoE (expert-id) kernels, which additionally serve the
-// i-quants (IQ1_S..IQ4_XS): their tile loaders are upstream's and the q8_1
-// activation layout they need is the same D4/DS4 the quantizer already writes.
+// i-quants (IQ1_S..IQ4_XS) and NVFP4: their tile loaders are upstream's and the
+// q8_1 activation layout they need is the same D4/DS4 the quantizer already writes.
 bool supported_moe(int ggml_type_id, int device);
 
 // Bytes of scratch the q8_1 activation buffer needs for this shape.

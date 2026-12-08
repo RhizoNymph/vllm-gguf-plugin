@@ -18,6 +18,7 @@ from gguf import GGMLQuantizationType as T
 import vllm_gguf_plugin.ops as ops
 from vllm_gguf_plugin.quantization.moe_kernels import (
     MMA_MIN_ROUTES_PER_EXPERT,
+    MMA_MIN_ROUTES_PER_EXPERT_FP4,
     GGUFMoEKernel,
     pad_for_mma,
     run_gguf_moe,
@@ -88,11 +89,16 @@ def test_mma_serves_nvfp4():
 
 
 def test_nvfp4_takes_the_mma_path_between_vec_and_grouped():
+    # Inkling 2 Mini: 128 experts, top-8. vec beats mma up to ~38 tokens on its
+    # NVFP4 layers (2.4 routes per expert), later than for the K quants.
     shape = dict(top_k=8, num_experts=128, host_resident=False, mma_available=True)
-    first = int(MMA_MIN_ROUTES_PER_EXPERT * 128 / 8)
-    assert select_moe_kernel(first - 1, **shape, w13_type=NVFP4, w2_type=NVFP4) == GGUFMoEKernel.VEC
-    for n in (first, 512, 2048):
-        assert select_moe_kernel(n, **shape, w13_type=NVFP4, w2_type=NVFP4) == GGUFMoEKernel.MMA
+    nv = dict(w13_type=NVFP4, w2_type=NVFP4)
+    for n in (1, 8, 12, 32, 38):
+        assert select_moe_kernel(n, **shape, **nv) == GGUFMoEKernel.VEC
+    for n in (39, 512, 2048):
+        assert select_moe_kernel(n, **shape, **nv) == GGUFMoEKernel.MMA
+    assert select_moe_kernel(12, **shape, w13_type=T.Q5_K, w2_type=T.Q5_0) == GGUFMoEKernel.MMA
+    assert MMA_MIN_ROUTES_PER_EXPERT_FP4 > MMA_MIN_ROUTES_PER_EXPERT
 
 
 def test_nvfp4_without_mma_uses_its_grouped_triton_kernel_for_prefill():

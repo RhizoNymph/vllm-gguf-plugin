@@ -82,6 +82,12 @@ MMA_MIN_ROUTES_PER_EXPERT_IQ = 1.4
 #: at 128, 4.17 / 4.20 at 192; layer 20 (IQ3_XXS/IQ4_NL) 2.89 / 3.53 at 128,
 #: 4.32 / 4.02 at 192.
 MMA_MIN_ROUTES_PER_EXPERT_IQ_GROUPED = 3.0
+#: NVFP4 experts: the vec kernel stays ahead to ~2.4 routes per expert.
+#: Inkling 2 Mini layer 8 (NVFP4 gate_up [2304x2304] / down [2304x1152], 128
+#: experts, top-8, with expert scales; us per layer call, CUDA graph replay):
+#: 8 tokens vec 423 / mma 977, 16 836 / 1449, 32 1675 / 1854, 40 2090 / 1954,
+#: 64 3360 / 2105.
+MMA_MIN_ROUTES_PER_EXPERT_FP4 = 2.4
 #: Expert types the grouped vec kernel serves; VLLM_GGUF_MOE_VEC_GROUPED=0
 #: turns it off (read once by the extension, so read here once too).
 GROUPED_VEC_TYPES = frozenset({18, 20, 22})  # IQ3_XXS, IQ4_NL, IQ2_S
@@ -141,6 +147,8 @@ def select_moe_kernel(
             return GGUFMoEKernel.DEQUANT_GROUPED
         if grouped_vec:
             mma_min = MMA_MIN_ROUTES_PER_EXPERT_IQ_GROUPED
+        elif types & {int(t) for t in FP4_QUANT_TYPES}:
+            mma_min = MMA_MIN_ROUTES_PER_EXPERT_FP4
         elif types & {int(t) for t in IMATRIX_QUANT_TYPES}:
             mma_min = MMA_MIN_ROUTES_PER_EXPERT_IQ
         else:

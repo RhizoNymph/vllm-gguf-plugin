@@ -50,7 +50,7 @@ top-8):
 
 | Kernel | When (device-resident NVFP4 pair) | NVFP4 runs on |
 |---|---|---|
-| `VEC` | below `MMA_MIN_ROUTES_PER_EXPERT` (0.75 -> under 12 tokens) | `ops.ggml_moe_a8_vec` -> CUDA `moe_vec_q<…, block_nvfp4, …>` |
+| `VEC` | below `MMA_MIN_ROUTES_PER_EXPERT_FP4` (2.4 -> up to 38 tokens; vec 423 / mma 977 us per layer at 8 tokens, 2090 / 1954 at 40) | `ops.ggml_moe_a8_vec` -> CUDA `moe_vec_q<…, block_nvfp4, …>` |
 | `MMA` | up to `MMA_GROUPED_ROUTES_PER_EXPERT` (144 -> 2304 tokens) | `ops.ggml_moe_mma` (tensor cores, q8_1 activations) |
 | `DEQUANT_GROUPED` | above | Triton dequantize per expert chunk + vLLM's grouped GEMM |
 | `MMQ` | no MMA kernels and > 64 tokens, both types NVFP4 | `ops.ggml_moe_a8` -> Triton `ggml_moe_a8_triton` |

@@ -39,7 +39,7 @@ gguf_moe_vec_grouped.md). With MMA available and the experts resident:
 
 | routes per expert (`tokens * top_k / experts`) | path |
 | --- | --- |
-| < `MMA_MIN_ROUTES_PER_EXPERT` (0.75; 1.4 when either expert type is an i-quant; 3.0 with `grouped_vec`) | VEC |
+| < `MMA_MIN_ROUTES_PER_EXPERT` (0.75; 1.4 when either expert type is an i-quant; 3.0 with `grouped_vec`; 2.4 when either is NVFP4) | VEC |
 | < `MMA_GROUPED_ROUTES_PER_EXPERT` (144) | MMA |
 | otherwise | DEQUANT_GROUPED |
 

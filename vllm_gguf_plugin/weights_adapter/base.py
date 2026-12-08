@@ -45,6 +45,17 @@ class BaseGGUFWeightsAdapter(ABC):
         del config
         return None
 
+    def shares_target_tensors(self, files: GGUFModelFiles) -> bool:
+        """Whether *files* borrow tensors from the target model's GGUF.
+
+        A speculative draft head shipped without the tensors it shares with
+        its target (e.g. the token embedding) returns True; the loader then
+        appends the target's backbone shards, and ``build_name_map`` picks the
+        shared tensors from them.
+        """
+        del files
+        return False
+
     @abstractmethod
     def build_name_map(
         self,

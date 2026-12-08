@@ -147,15 +147,86 @@ architecture. Differences the adapter handles:
   unchanged. Packed rows are whole, so the split keeps the GGUF type.
 * **MTP block in the main file.** `block_count` 41 with
   `nextn_predict_layers` 1: `qwen4exp_name_map` skips every `blk.i.*` with
-  `i >= block_count - nextn_predict_layers` (logged). No draft adapter maps
-  it yet.
+  `i >= block_count - nextn_predict_layers` (logged) for the target, and
+  `Qwen4ExpMtpGGUFAdapter` loads it as the `Qwen4ExpMTP` draft (see
+  "MTP draft from the main file").
 * **Shards.** Shard 2 holds only `per_layer_token_embd.weight`
   [160003584, 128] IQ4_NL (11.5 GB); it stays in pinned host memory under
   the default engram CPU offload.
 
+### MTP draft from the main file
+
+`--speculative-config '{"method":"mtp","num_speculative_tokens":2}'` builds a
+draft `ModelConfig` whose `model_type` vLLM rewrites to `qwen4_exp_mtp`;
+`Qwen4ExpMtpGGUFAdapter` (`weights_adapter/qwen4_exp.py`) matches it and
+returns architecture `Qwen4ExpMTP`.
+
+* **Config source.** vLLM's MTP default points the draft at the target's
+  `model_weights` (the `.gguf`), whose metadata cannot give a qwen4exp
+  config. `plugin.py`'s `create_speculative_config` hides the target's
+  `model_weights` while the draft config is built, so it reads the target's
+  config source (`--tokenizer` / `--hf-config-path` repo), then points the
+  draft's `model_weights` at the GGUF.
+* **Names** (`qwen4exp_mtp_name_map`): `blk.40.<layer tensor>` →
+  `mtp.layers.40.<suffix>` (same table as the trunk); the index is the GGUF
+  block on purpose, because vLLM builds the draft layer with prefix
+  `mtp.layers.40` and the quant config's unquantized modules and expert specs
+  are looked up by module prefix. `transform_weights` renames them to the
+  checkpoint's `mtp.layers.0.` last, for `Qwen4ExpMTP.load_weights`.
+  `nextn.eh_proj` → placeholder split by columns into `mtp.fc_embedding` |
+  `mtp.fc_hidden` (llama.cpp writes `cat([fc_embedding, fc_hidden], dim=1)`;
+  the cut is `hidden_size / block * block_bytes` bytes per packed row);
+  `nextn.enorm`/`hnorm` → `mtp.pre_fc_norm_{embedding,hidden}` (−1, the
+  converter folded +1); `nextn.hc_head_{norm,down,up}` →
+  `mtp.hyper_connection_mixer.*` (dequantized like every HC weight);
+  `token_embd` → `embed_tokens` (under PP the draft runs on the last stage,
+  which has no target embedding). `output` is not mapped: `lm_head` stays an
+  unquantized placeholder and the target's head is shared after loading.
+* **Fork side** (vLLM `fix: load the qwen4exp mtp draft from a gguf under
+  pipeline parallelism`): the draft reuses the loader-filled
+  `vllm_config.quant_config`, and keeps its own embedding under PP.
+
+Measured (2x 3090, PP=2): k=1 accepts 75%, k=2 60% (best: +45% single-stream
+decode), k=3 is slower than k=2.
+
+### MTP draft from a standalone head GGUF
+
+Qwen3.8-Flash-Next's GGUFs carry no MTP block; unsloth ships it separately
+(`MTP/mtp-Qwen3.8-Flash-Next-shared-{Q4_K_M,Q8_0,BF16}.gguf`): `blk.48.*` only,
+`qwen4exp.block_count` 49, `nextn_predict_layers` 1,
+`nextn_shared_target_tensors` true (token embedding and output borrowed from
+the target), and no `qwen4exp.ple.*` keys.
+
+`--speculative-config '{"method":"mtp","model":"<head>.gguf",
+"num_speculative_tokens":2}'`:
+
+* **Config.** `plugin.py`'s `create_speculative_config` sees an MTP method
+  with a GGUF `model` while the target is a GGUF: it builds the draft config
+  exactly like the in-file case (drops `model` for the call, hides the target
+  weights so the config comes from the target's config source) and then sets
+  the draft's `model_weights` to the head.
+* **Files.** `BaseGGUFWeightsAdapter.shares_target_tensors(files)` (False by
+  default) is True for `Qwen4ExpMtpGGUFAdapter` when the head's metadata sets
+  `nextn_shared_target_tensors`. `GGUFModelLoader._prepare_adapter` then
+  appends the target's backbone shards (resolved from
+  `vllm_config.model_config`, the same way the target resolved them on this
+  rank) after the head; a shared head loaded without a target is an error.
+  Metadata still comes from the head (primary backbone), so `block_count` 49
+  picks `blk.48.`; `qwen4exp_mtp_name_map` maps that block plus the target's
+  `token_embd` and skips every other target tensor (unread). `output.weight`
+  is present, so `tie_word_embeddings` stays False and the LM head is shared.
+* **Validation.** `validate_qwen4exp_config(..., check_ple=False)` for a
+  shared head: it has no PLE metadata, and the draft runs without PLE.
+
+Measured (3x RTX 3090, PP=3, the Q4_K_M head on the last stage): acceptance
+per position ~0.7 / ~0.45 at k=2 on prose, higher on code/JSON; single stream
+80 -> 97-103 tok/s, fixed prose/code/JSON prompts 80 -> 105/122/129.
+
 Fixtures: `tests/fixtures/qwen4_moe/` (UD-Q4_K_XL headers of both shards,
 repo `config.json`, HF checkpoint names/shapes); tests in
-`tests/test_qwen4_moe_adapter.py`.
+`tests/test_qwen4_moe_adapter.py`, `tests/test_qwen4_moe_mtp_adapter.py` and
+`tests/test_qwen4exp_mtp_head.py` (shared flag, PLE-less validation, name map
+over head + target names, the loader appending target shards).
 
 ## Storage decisions
 

@@ -57,15 +57,15 @@ def _fused_moe_gguf(
     weight_type: int,
     weight_type2: int,
     activation: str,
+    w13_scale: Optional[torch.Tensor] = None,  # noqa: UP045 (op schema)
+    w2_scale: Optional[torch.Tensor] = None,  # noqa: UP045
+    situ_beta: float | None = None,
+    situ_linear_beta: float | None = None,
     clamp_limit: float | None = None,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
-    situ_beta: float | None = None,
-    situ_linear_beta: float | None = None,
     w1_host_resident: bool = False,
     w2_host_resident: bool = False,
-    w13_scale: Optional[torch.Tensor] = None,  # noqa: UP045 (op schema)
-    w2_scale: Optional[torch.Tensor] = None,  # noqa: UP045
 ) -> torch.Tensor:
     kernel = select_moe_kernel(
         num_tokens=x.shape[0],
@@ -125,15 +125,15 @@ def _fused_moe_gguf_fake(
     weight_type: int,
     weight_type2: int,
     activation: str,
+    w13_scale: Optional[torch.Tensor] = None,  # noqa: UP045 (op schema)
+    w2_scale: Optional[torch.Tensor] = None,  # noqa: UP045
+    situ_beta: float | None = None,
+    situ_linear_beta: float | None = None,
     clamp_limit: float | None = None,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
-    situ_beta: float | None = None,
-    situ_linear_beta: float | None = None,
     w1_host_resident: bool = False,
     w2_host_resident: bool = False,
-    w13_scale: Optional[torch.Tensor] = None,  # noqa: UP045 (op schema)
-    w2_scale: Optional[torch.Tensor] = None,  # noqa: UP045
 ) -> torch.Tensor:
     return torch.empty_like(x)
 

@@ -108,13 +108,17 @@ CUDA_OP_QUANT_TYPES: Mapping[str, frozenset[int]] = MappingProxyType(
 )
 
 
-def _cuda_kernel_available(op_name: str, quant_type: int) -> bool:
-    """True when the CUDA extension serves ``op_name`` for ``quant_type``."""
+def _cuda_kernel_available(op_name: str, quant_type: int | None = None) -> bool:
+    """True when the CUDA extension serves ``op_name`` for ``quant_type``
+    (or, without a type, when it has the op at all: ops whose type support is
+    queried from the extension, e.g. ``ggml_moe_mma``)."""
     if not _CUDA_ENABLED:
         return False
     namespace = getattr(torch.ops, "_C_gguf", None)
     if namespace is None or not hasattr(namespace, op_name):
         return False
+    if quant_type is None:
+        return True
     return int(quant_type) in CUDA_OP_QUANT_TYPES[op_name]
 
 

@@ -15,9 +15,9 @@ from gguf import GGMLQuantizationType as T
 from vllm_gguf_plugin import ops
 from vllm_gguf_plugin.quantization import fused_moe as gguf_fused_moe
 from vllm_gguf_plugin.quantization import linear as gguf_linear
-from vllm_gguf_plugin.quantization.fused_moe import (
-    GROUPED_MOE_MIN_TOKENS,
-    MoEKernel,
+from vllm_gguf_plugin.quantization.moe_kernels import (
+    MMQ_MIN_TOKENS,
+    GGUFMoEKernel,
     select_moe_kernel,
 )
 from vllm_gguf_plugin.quantization.utils import (
@@ -90,40 +90,49 @@ def test_cuda_kernel_needs_the_type_in_that_ops_set(monkeypatch):
 
 
 # --------------------------------------------------------- MoE selection
+#
+# NVFP4 decode takes the CUDA vec kernel; prefill takes the tensor-core MMA
+# path where the extension serves it (test_moe_mma_nvfp4.py), else NVFP4's
+# Triton grouped kernel (ggml_moe_a8, kind MMQ). Mixed pairs never share one
+# grouped launch: without MMA they stay on vec and then dequantize per expert.
+
+INKLING = dict(top_k=8, num_experts=128, host_resident=False)
 
 
-@pytest.mark.parametrize("tokens", [1, 2, 8, 32, GROUPED_MOE_MIN_TOKENS])
+def _pick(tokens, t1=NVFP4, t2=NVFP4, mma=False):
+    return select_moe_kernel(
+        tokens, **INKLING, w13_type=t1, w2_type=t2, mma_available=mma
+    )
+
+
+@pytest.mark.parametrize("tokens", [1, 2, 8, 32, MMQ_MIN_TOKENS])
 def test_nvfp4_decode_takes_the_vector_kernel(tokens):
-    assert select_moe_kernel(NVFP4, NVFP4, tokens) is MoEKernel.VECTOR
+    assert _pick(tokens) is GGUFMoEKernel.VEC
 
 
-@pytest.mark.parametrize("tokens", [GROUPED_MOE_MIN_TOKENS + 1, 512, 8192])
+@pytest.mark.parametrize("tokens", [MMQ_MIN_TOKENS + 1, 512, 8192])
 def test_nvfp4_prefill_takes_the_grouped_kernel(tokens):
-    assert select_moe_kernel(NVFP4, NVFP4, tokens) is MoEKernel.GROUPED
+    assert _pick(tokens) is GGUFMoEKernel.MMQ
 
 
 @pytest.mark.parametrize("other", [T.Q5_0, T.Q4_K, T.IQ4_XS])
-@pytest.mark.parametrize("tokens", [1, 512])
-def test_nvfp4_beside_another_type_takes_the_vector_kernel(other, tokens):
-    # A grouped launch shares one block size across both GEMMs; Triton's
-    # (NVFP4) and the CUDA MMQ kernel's differ, so mixed pairs stay per token.
-    assert select_moe_kernel(NVFP4, int(other), tokens) is MoEKernel.VECTOR
-    assert select_moe_kernel(int(other), NVFP4, tokens) is MoEKernel.VECTOR
+@pytest.mark.parametrize("tokens", [1, 64])
+def test_nvfp4_beside_another_type_decodes_on_the_vector_kernel(other, tokens):
+    assert _pick(tokens, NVFP4, int(other)) is GGUFMoEKernel.VEC
+    assert _pick(tokens, int(other), NVFP4) is GGUFMoEKernel.VEC
 
 
-@pytest.mark.parametrize(
-    "qtype,tokens,kernel",
-    [
-        (T.Q4_K, 1, MoEKernel.VECTOR),
-        (T.Q4_K, GROUPED_MOE_MIN_TOKENS, MoEKernel.VECTOR),
-        (T.Q4_K, GROUPED_MOE_MIN_TOKENS + 1, MoEKernel.GROUPED),
-        (T.IQ4_XS, 4096, MoEKernel.VECTOR),
-        (T.BF16, 1, MoEKernel.PER_TOKEN),
-        (T.BF16, 4096, MoEKernel.PER_TOKEN),
-    ],
-)
-def test_other_types_keep_their_kernels(qtype, tokens, kernel):
-    assert select_moe_kernel(int(qtype), int(qtype), tokens) is kernel
+@pytest.mark.parametrize("other", [T.Q5_0, T.Q4_K, T.IQ4_XS])
+def test_nvfp4_beside_another_type_never_shares_a_grouped_launch(other):
+    # One grouped launch aligns tokens with one block size; Triton's (NVFP4)
+    # and the CUDA MMQ kernel's differ, so large mixed batches dequantize.
+    for t1, t2 in ((NVFP4, int(other)), (int(other), NVFP4)):
+        assert _pick(8192, t1, t2) is GGUFMoEKernel.DEQUANT_GROUPED
+
+
+def test_dense_types_take_the_per_token_path():
+    assert _pick(1, int(T.BF16), int(T.BF16)) is GGUFMoEKernel.NAIVE
+    assert _pick(4096, int(T.BF16), int(T.BF16)) is GGUFMoEKernel.NAIVE
 
 
 # ------------------------------------------- _fused_moe_gguf call routing
@@ -136,6 +145,8 @@ E, TOP_K, H, INTER = 4, 2, 128, 64
 def recorded(monkeypatch):
     """Replace the MoE entry points with shape-correct stand-ins that log
     which one ran."""
+    from vllm_gguf_plugin.quantization import moe_kernels
+
     calls: list[tuple[str, int]] = []
 
     def moe_a8(x, w, sorted_ids, expert_ids, num_post, qtype, row, top_k, tokens):
@@ -161,17 +172,16 @@ def recorded(monkeypatch):
     def activation(act, out, inp, *, activation_config=None, **_):
         out.copy_(inp[..., : out.shape[-1]])
 
-    import vllm.model_executor.layers.fused_moe.fused_moe as vllm_fused_moe
-
-    monkeypatch.setattr(gguf_fused_moe.ops, "ggml_moe_a8", moe_a8)
-    monkeypatch.setattr(gguf_fused_moe.ops, "ggml_moe_a8_vec", moe_a8_vec)
-    monkeypatch.setattr(gguf_fused_moe.ops, "moe_sum", moe_sum)
-    monkeypatch.setattr(gguf_fused_moe, "apply_moe_activation", activation)
-    monkeypatch.setattr(vllm_fused_moe, "moe_align_block_size", align)
+    monkeypatch.setattr(moe_kernels.ops, "ggml_moe_a8", moe_a8)
+    monkeypatch.setattr(moe_kernels.ops, "ggml_moe_a8_vec", moe_a8_vec)
+    monkeypatch.setattr(moe_kernels.ops, "moe_sum", moe_sum)
+    monkeypatch.setattr(moe_kernels, "apply_moe_activation", activation)
+    monkeypatch.setattr(moe_kernels, "moe_align_block_size", align)
     return calls
 
 
 def _run(tokens: int, t1: int = NVFP4, t2: int = NVFP4) -> torch.Tensor:
+    # CPU tensors: the tensor-core path is never available here.
     x = torch.zeros(tokens, H)
     ids = torch.zeros(tokens, TOP_K, dtype=torch.int32)
     weights = torch.ones(tokens, TOP_K)
@@ -191,8 +201,8 @@ def test_nvfp4_decode_calls_the_vector_op_twice(recorded):
 def test_nvfp4_prefill_calls_the_grouped_op_with_triton_block_size(recorded):
     from vllm_gguf_plugin.triton.fused_moe.utils import get_triton_moe_block_m
 
-    out = _run(tokens=GROUPED_MOE_MIN_TOKENS + 1)
-    assert out.shape == (GROUPED_MOE_MIN_TOKENS + 1, H)
+    out = _run(tokens=MMQ_MIN_TOKENS + 1)
+    assert out.shape == (MMQ_MIN_TOKENS + 1, H)
     assert recorded == [
         ("align", get_triton_moe_block_m(NVFP4)),
         ("grouped", NVFP4),

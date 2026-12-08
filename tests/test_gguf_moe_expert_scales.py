@@ -23,6 +23,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_gguf_plugin import quantization as gguf_quantization
 from vllm_gguf_plugin.quantization import fused_moe as gguf_fused_moe
+from vllm_gguf_plugin.quantization import moe_kernels
 from vllm_gguf_plugin.quantization.utils import MOE_VEC_QUANT_TYPES
 
 pytestmark = [pytest.mark.cpu]
@@ -84,7 +85,8 @@ def reference_kernels(monkeypatch):
 
     monkeypatch.setattr(gguf_fused_moe.ops, "ggml_moe_a8_vec", moe_a8_vec)
     monkeypatch.setattr(gguf_fused_moe.ops, "moe_sum", moe_sum)
-    monkeypatch.setattr(gguf_fused_moe, "apply_moe_activation", activation)
+    # The activation runs in moe_kernels (run_gguf_moe), shared by every path.
+    monkeypatch.setattr(moe_kernels, "apply_moe_activation", activation)
     return calls
 
 
@@ -164,11 +166,16 @@ def _method(expert_scales: bool):
     config = gguf_quantization.GGUFConfig()
     config.moe_expert_scales = expert_scales
     moe = SimpleNamespace(
-        activation_situ_beta=GATE_CAP, activation_situ_linear_beta=UP_CAP
+        activation_situ_beta=GATE_CAP,
+        activation_situ_linear_beta=UP_CAP,
+        swiglu_limit=None,
+        swiglu_alpha=None,
+        swiglu_beta=None,
     )
     method = gguf_fused_moe.GGUFMoEMethod.__new__(gguf_fused_moe.GGUFMoEMethod)
     method.quant_config = config
     method.moe = moe
+    method.expert_spec = None
     layer = torch.nn.Module()
     method.create_weights(
         layer,
@@ -208,8 +215,14 @@ def test_apply_threads_scales_and_betas(monkeypatch):
     method, layer = _method(expert_scales=True)
     seen = {}
 
-    def fake_op(x, w1, w2, tw, ti, t1, t2, act, s13, s2, beta, linear_beta):
-        seen.update(s13=s13, s2=s2, beta=beta, linear_beta=linear_beta, act=act)
+    def fake_op(x, w1, w2, tw, ti, t1, t2, act, **kwargs):
+        seen.update(
+            s13=kwargs["w13_scale"],
+            s2=kwargs["w2_scale"],
+            beta=kwargs["situ_beta"],
+            linear_beta=kwargs["situ_linear_beta"],
+            act=act,
+        )
         return torch.zeros_like(x)
 
     monkeypatch.setattr(gguf_quantization, "fused_moe_gguf", fake_op)

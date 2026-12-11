@@ -66,7 +66,10 @@ Overview:
       one-vector launch, so results are bit-identical. ggml NVFP4 decodes on
       CUDA vector kernels (dense MMVQ, per-token MoE) and prefills on Triton
       (dequantize, grouped fused MoE); ops.py keeps a per-op table of the
-      types each CUDA kernel serves. MoE layers may carry per-expert
+      types each CUDA kernel serves. Dense GEMMs pick their kernel in
+      quantization/linear.py select_dense_gemm (mmvq, MMQ / tensor-core MMQ,
+      dequantize+cuBLAS from VLLM_GGUF_MMQ_SAFE rows, or the opt-in int8
+      W8A8 GEMM in csrc/gguf/w8a8 in its place). MoE layers may carry per-expert
       output scales and SITU betas; merged linears with a dense shard beside
       quantized ones store them unpadded in one byte buffer.
   data_flow: >
@@ -192,6 +195,21 @@ Features Index:
       - vllm_gguf_plugin.quantization.linear._mmvq_max_rows
     depends_on: []
     doc: docs/features/gguf_dense_small_batch.md
+  gguf_w8a8_prefill:
+    description: >
+      Opt-in int8 tensor-core GEMM for prefill-sized GGUF linears
+      (VLLM_GGUF_W8A8, VLLM_GGUF_W8A8_TYPES): per-call re-quantisation of the
+      GGUF weight and of the activations to group-scaled int8, taking the
+      place of dequantize+cuBLAS for M >= VLLM_GGUF_MMQ_SAFE (never below it,
+      so mmvq / MMQ / the tensor-core MMQ keep their batches); applied per
+      GEMM view, so one-type merged, packed mixed-type and flat-group shards
+      all qualify when aligned and tileable.
+    entry_points:
+      - vllm_gguf_plugin.quantization.linear.select_dense_gemm
+      - vllm_gguf_plugin.quantization.linear._fused_mul_mat_gguf
+      - vllm_gguf_plugin.ops.ggml_mul_mat_w8a8
+    depends_on: [gguf_dense_small_batch, gguf_merged_shards]
+    doc: docs/features/gguf_w8a8_prefill.md
   gguf_merged_shards:
     description: >
       Merged linears whose GGUF shards have different quant types store the

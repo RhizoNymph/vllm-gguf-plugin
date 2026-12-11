@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+from enum import StrEnum
+from typing import assert_never
 
 import gguf
 import torch
 from gguf import GGMLQuantizationType as WeightType
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
     LinearMethodBase,
     register_weight_loader_v2_supported_method,
@@ -32,6 +35,8 @@ from .utils import (
     MMVQ_QUANT_TYPES,
     UNQUANTIZED_TYPES,
 )
+
+logger = init_logger(__name__)
 
 # Batch size at or above which the fused MMQ kernel loses to
 # dequantize-then-cuBLAS, so prefill-shaped GEMMs take the dequant path instead.
@@ -93,6 +98,78 @@ _MMVQ_IL = os.environ.get("VLLM_GGUF_MMVQ_IL", "0") not in ("", "0")
 _MMVQ_IL_TYPES = {int(WeightType.Q6_K)}
 
 
+class GGUFW8A8ConfigError(ValueError):
+    """VLLM_GGUF_W8A8 / VLLM_GGUF_W8A8_TYPES hold an unsupported value."""
+
+
+_W8A8_GROUPS = (128, 256)
+_W8A8_DEFAULT_GROUP = 128
+
+
+def _parse_w8a8_group(raw: str) -> int:
+    """VLLM_GGUF_W8A8: unset / "0" -> 0 (off), "1" -> the default group, or a group
+    size (K values per int8 scale) from _W8A8_GROUPS."""
+    raw = raw.strip()
+    if raw in ("", "0"):
+        return 0
+    if raw == "1":
+        return _W8A8_DEFAULT_GROUP
+    if raw.isdigit() and int(raw) in _W8A8_GROUPS:
+        return int(raw)
+    raise GGUFW8A8ConfigError(
+        f"VLLM_GGUF_W8A8={raw!r}: expected 0, 1 or one of {_W8A8_GROUPS}"
+    )
+
+
+# Weight types the W8A8 kernel can decode, and the default subset it is used for.
+# Re-quantising Q6_K / Q8_0 to int8 adds a second rounding that MMQ (which keeps
+# their weights exact) does not: on real Qwen3.6-27B prefill activations W8A8 at
+# G=128 is ~1.6e-2 relative error there vs ~0.9e-2 for MMQ, while on Q4_K / Q5_K
+# it is below MMQ (1.4e-2 vs 1.7e-2 median). End to end, all four types moved
+# greedy replies at non-tie margins (up to 0.875 nats), so by default only Q4_K
+# and Q5_K -- 79% of that model's GEMM FLOPs -- take W8A8.
+_W8A8_TYPE_IDS = {
+    "Q8_0": int(WeightType.Q8_0),
+    "Q4_K": int(WeightType.Q4_K),
+    "Q5_K": int(WeightType.Q5_K),
+    "Q6_K": int(WeightType.Q6_K),
+}
+_W8A8_DEFAULT_TYPES = "Q4_K,Q5_K"
+
+
+def _parse_w8a8_types(raw: str) -> frozenset[int]:
+    """VLLM_GGUF_W8A8_TYPES: comma-separated GGUF type names (default Q4_K,Q5_K)."""
+    names = [n.strip().upper() for n in (raw or _W8A8_DEFAULT_TYPES).split(",") if n.strip()]
+    unknown = [n for n in names if n not in _W8A8_TYPE_IDS]
+    if unknown or not names:
+        raise GGUFW8A8ConfigError(
+            f"VLLM_GGUF_W8A8_TYPES={raw!r}: expected names from {sorted(_W8A8_TYPE_IDS)}"
+        )
+    return frozenset(_W8A8_TYPE_IDS[n] for n in names)
+
+
+# Group-scaled int8 tensor-core GEMM for prefill (csrc/gguf/w8a8). With it on,
+# GEMMs that would take the dequantize+cuBLAS path (M >= VLLM_GGUF_MMQ_SAFE)
+# instead re-quantise the GGUF weight and the activations to int8 with one fp32
+# scale per (row, group of K values) and run on the int8 MMA, which has twice
+# the bf16 tensor-core rate on sm_86. It only replaces dequantize+cuBLAS, so it
+# needs VLLM_GGUF_MMQ_SAFE > 0; batches below that threshold keep mmvq / MMQ
+# (and the tensor-core MMQ under VLLM_GGUF_MMA_MMQ). Off by default: it trades
+# accuracy (int8 activations, the MMQ numerics class decode already uses) for
+# prefill speed.
+_W8A8_GROUP = _parse_w8a8_group(os.environ.get("VLLM_GGUF_W8A8", ""))
+_W8A8_TYPES = _parse_w8a8_types(os.environ.get("VLLM_GGUF_W8A8_TYPES", ""))
+# The kernels load operands 16 bytes at a time.
+_W8A8_ALIGN = 16
+if _W8A8_GROUP and _MMQ_SAFE <= 0:
+    logger.warning(
+        "w8a8 prefill GEMM inactive: VLLM_GGUF_W8A8=%d replaces dequant+cuBLAS, "
+        "which needs VLLM_GGUF_MMQ_SAFE > 0 (mmq_safe=%d)",
+        _W8A8_GROUP,
+        _MMQ_SAFE,
+    )
+
+
 def _whole_mma_steps(weight: torch.Tensor, weight_type: int) -> bool:
     """Whether rows are whole 256-value MMA steps (else the MMA path is not
     taken for this weight; see ggml_mul_mat_a8)."""
@@ -128,31 +205,96 @@ def _prefer_dequant_gemm(x: torch.Tensor, weight_type: int) -> bool:
     return _MMQ_SAFE > 0 and x.shape[0] >= _MMQ_SAFE and weight_type in DEQUANT_TYPES
 
 
+def _w8a8_applies(x: torch.Tensor, weight: torch.Tensor, weight_type: int) -> bool:
+    """True when the W8A8 GEMM is enabled for this weight type and computes this
+    GEMM: CUDA bf16/fp16 activations, 16-byte aligned operands (a shard packed
+    after a Q6_K / Q8_0 one may not be) and a shape the kernel tiles."""
+    if not _W8A8_GROUP or int(weight_type) not in _W8A8_TYPES:
+        return False
+    if x.dtype not in (torch.bfloat16, torch.float16) or not ops.w8a8_available(x):
+        return False
+    if not weight.is_contiguous():
+        return False
+    if x.data_ptr() % _W8A8_ALIGN or weight.data_ptr() % _W8A8_ALIGN:
+        return False
+    block_size, type_size = gguf.GGML_QUANT_SIZES[WeightType(int(weight_type))]
+    cols = weight.shape[1] // type_size * block_size
+    return cols == x.shape[1] and ops.w8a8_supported(
+        int(weight_type), weight.shape[0], cols, _W8A8_GROUP
+    )
+
+
+class GGUFDenseGemm(StrEnum):
+    """Kernel path of one dense GGUF GEMM (see select_dense_gemm)."""
+
+    UNQUANTIZED = "unquantized"
+    MMVQ = "mmvq"
+    W8A8 = "w8a8"
+    DEQUANT = "dequant"
+    MMQ = "mmq"
+
+
+def select_dense_gemm(
+    x: torch.Tensor, weight: torch.Tensor, weight_type: int
+) -> GGUFDenseGemm:
+    """Pick the kernel for ``x @ weight.T``; ``x`` is already dense (contiguous).
+
+    Precedence, first match wins:
+      1. UNQUANTIZED: F32 / F16 / BF16 weights, a plain matmul.
+      2. MMVQ: rows <= _mmvq_max_rows (raised by VLLM_GGUF_MMVQ_IL, lowered by
+         VLLM_GGUF_MMA_MMQ for the types it measures).
+      3. M >= VLLM_GGUF_MMQ_SAFE (> 0): W8A8 when VLLM_GGUF_W8A8 is on and
+         _w8a8_applies, else DEQUANT (dequantize + cuBLAS).
+      4. MMQ: ggml_mul_mat_a8, which runs llama.cpp's tensor-core MMQ under
+         VLLM_GGUF_MMA_MMQ and the dp4a MMQ otherwise.
+      5. DEQUANT for types without an MMQ kernel.
+    """
+    if weight_type in UNQUANTIZED_TYPES:
+        return GGUFDenseGemm.UNQUANTIZED
+    if (
+        x.shape[0] <= _mmvq_max_rows(weight, weight_type)
+        and weight_type in MMVQ_QUANT_TYPES
+    ):
+        return GGUFDenseGemm.MMVQ
+    if _prefer_dequant_gemm(x, weight_type):
+        if _w8a8_applies(x, weight, weight_type):
+            return GGUFDenseGemm.W8A8
+        return GGUFDenseGemm.DEQUANT
+    if weight_type in MMQ_QUANT_TYPES:
+        return GGUFDenseGemm.MMQ
+    if weight_type in DEQUANT_TYPES:
+        return GGUFDenseGemm.DEQUANT
+    raise NotImplementedError(
+        f"Unsupported GGUF quantization type: {WeightType(weight_type)}"
+    )
+
+
 def _fused_mul_mat_gguf(
     x: torch.Tensor, weight: torch.Tensor, weight_type: int
 ) -> torch.Tensor:
-    mmvq_safe = _mmvq_max_rows(weight, weight_type)
     if x.shape[0] == 0:
         return torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
-    if weight_type in UNQUANTIZED_TYPES:
-        if weight.dtype != x.dtype:
-            weight = weight.to(x.dtype)
-        return x @ weight.T
     # The ggml kernels read x as dense rows (row stride == width); a view into
     # a wider fused projection (e.g. KDA's f_a / g_a slices) is not.
-    x = x.contiguous()
-    if x.shape[0] <= mmvq_safe and weight_type in MMVQ_QUANT_TYPES:
-        y = ops.ggml_mul_mat_vec_a8(weight, x, weight_type, weight.shape[0])
-    elif _prefer_dequant_gemm(x, weight_type):
-        y = _dequant_gemm(x, weight, weight_type)
-    elif weight_type in MMQ_QUANT_TYPES:
-        y = ops.ggml_mul_mat_a8(weight, x, weight_type, weight.shape[0])
-    elif weight_type in DEQUANT_TYPES:
-        y = _dequant_gemm(x, weight, weight_type)
-    else:
-        weight_type = WeightType(weight_type)
-        raise NotImplementedError(f"Unsupported GGUF quantization type: {weight_type}")
-    return y
+    if weight_type not in UNQUANTIZED_TYPES:
+        x = x.contiguous()
+    match select_dense_gemm(x, weight, weight_type):
+        case GGUFDenseGemm.UNQUANTIZED:
+            if weight.dtype != x.dtype:
+                weight = weight.to(x.dtype)
+            return x @ weight.T
+        case GGUFDenseGemm.MMVQ:
+            return ops.ggml_mul_mat_vec_a8(weight, x, weight_type, weight.shape[0])
+        case GGUFDenseGemm.W8A8:
+            return ops.ggml_mul_mat_w8a8(
+                weight, x, weight_type, weight.shape[0], _W8A8_GROUP
+            )
+        case GGUFDenseGemm.DEQUANT:
+            return _dequant_gemm(x, weight, weight_type)
+        case GGUFDenseGemm.MMQ:
+            return ops.ggml_mul_mat_a8(weight, x, weight_type, weight.shape[0])
+        case unreachable:
+            assert_never(unreachable)
 
 
 def _fused_mul_mat_gguf_fake(

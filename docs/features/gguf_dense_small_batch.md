@@ -13,13 +13,16 @@
 
 - The default (`VLLM_GGUF_MMA_MMQ` unset): mmvq / DP4A MMQ thresholds are
   unchanged.
-- Prefill-sized batches: `VLLM_GGUF_MMQ_SAFE` (dequantize + cuBLAS from that
-  many rows) still applies first.
+- Prefill-sized batches: from `VLLM_GGUF_MMQ_SAFE` rows, dequantize + cuBLAS (or
+  the opt-in W8A8 GEMM, see `gguf_w8a8_prefill.md`) instead of MMQ; mmvq's own
+  threshold is checked before it. The full precedence is in
+  `select_dense_gemm`.
 - MoE experts (see `gguf_moe_mma.md`).
 
 ## Data / control flow
 
-`_fused_mul_mat_gguf(x, weight, type)` (quantization/linear.py):
+`_fused_mul_mat_gguf(x, weight, type)` dispatches on `select_dense_gemm`
+(quantization/linear.py):
 
 1. `_mmvq_max_rows(weight, type)`: the largest batch that takes mmvq.
    - With `VLLM_GGUF_MMA_MMQ=1`, a type in `_MMA_MIN_ROWS` and whole MMA steps
@@ -85,7 +88,7 @@ this guard, `VLLM_GGUF_MMA_MMQ=1` produced NaN logits on Flash-Next.
 
 | file | role |
 | --- | --- |
-| `vllm_gguf_plugin/quantization/linear.py` | `_MMA_MMQ`, `_MMA_MIN_ROWS`, `_MMA_LARGE_WEIGHT_BYTES`, `_whole_mma_steps`, `_mmvq_max_rows`, `_fused_mul_mat_gguf` |
+| `vllm_gguf_plugin/quantization/linear.py` | `_MMA_MMQ`, `_MMA_MIN_ROWS`, `_MMA_LARGE_WEIGHT_BYTES`, `_whole_mma_steps`, `_mmvq_max_rows`, `GGUFDenseGemm`, `select_dense_gemm`, `_fused_mul_mat_gguf` |
 | `vllm_gguf_plugin/quantization/linear.py` | `_MMVQ_IL`, `_MMVQ_IL_TYPES`, `_MMVQ_IL_MAX_ROWS` |
 | `vllm_gguf_plugin/csrc/gguf/gguf_kernel.cu` | `ggml_mul_mat_a8`: MMA only when `col % 256 == 0`; `ggml_mul_mat_vec_a8`: interleaved Q6_K path |
 | `vllm_gguf_plugin/csrc/gguf/mmvq_il.cuh` | `quantize_q8_1_il`, `mul_mat_vec_q6_K_il`, `mul_mat_vec_q6_K_il_cuda`, `mmvq_il_buffer_ints`, `mmvq_il_enabled` |

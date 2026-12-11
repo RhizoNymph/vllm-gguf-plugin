@@ -23,6 +23,15 @@ Tensor ggml_moe_mma_route(Tensor topk_ids, int64_t num_experts);
 Tensor ggml_moe_mma(Tensor X, Tensor W, Tensor route, int64_t type,
                     int64_t top_k, int64_t mmq_x, int64_t input);
 Tensor ggml_moe_weighted_sum(Tensor Y, Tensor topk_weights, ScalarType dtype);
+// W8A8 prefill GEMM (csrc/gguf/w8a8/op.cu).
+Tensor ggml_mul_mat_w8a8(Tensor W, Tensor X, int64_t type, int64_t row,
+                         int64_t group);
+bool w8a8_supported(int64_t type, int64_t row, int64_t col, int64_t group);
+void w8a8_quantize_act(Tensor X, Tensor aq, Tensor sa, int64_t group);
+void w8a8_requant_weight(Tensor W, Tensor bq, Tensor sb, int64_t type,
+                         int64_t group);
+void w8a8_gemm(Tensor aq, Tensor sa, Tensor bq, Tensor sb, Tensor Y,
+               int64_t group);
 
 STABLE_TORCH_LIBRARY(_C_gguf, ops) {
   ops.def(
@@ -51,6 +60,19 @@ STABLE_TORCH_LIBRARY(_C_gguf, ops) {
   ops.def(
       "ggml_moe_weighted_sum(Tensor Y, Tensor topk_weights, ScalarType dtype) "
       "-> Tensor");
+  ops.def(
+      "ggml_mul_mat_w8a8(Tensor W, Tensor X, int type, SymInt row, int group) "
+      "-> Tensor");
+  ops.def("w8a8_supported(int type, SymInt row, SymInt col, int group) -> bool");
+  ops.def(
+      "w8a8_quantize_act(Tensor X, Tensor(a!) aq, Tensor(b!) sa, int group) "
+      "-> ()");
+  ops.def(
+      "w8a8_requant_weight(Tensor W, Tensor(a!) bq, Tensor(b!) sb, int type, "
+      "int group) -> ()");
+  ops.def(
+      "w8a8_gemm(Tensor aq, Tensor sa, Tensor bq, Tensor sb, Tensor(a!) Y, "
+      "int group) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C_gguf, CUDA, ops) {
@@ -62,11 +84,16 @@ STABLE_TORCH_LIBRARY_IMPL(_C_gguf, CUDA, ops) {
   ops.impl("ggml_moe_mma_route", TORCH_BOX(&ggml_moe_mma_route));
   ops.impl("ggml_moe_mma", TORCH_BOX(&ggml_moe_mma));
   ops.impl("ggml_moe_weighted_sum", TORCH_BOX(&ggml_moe_weighted_sum));
+  ops.impl("ggml_mul_mat_w8a8", TORCH_BOX(&ggml_mul_mat_w8a8));
+  ops.impl("w8a8_quantize_act", TORCH_BOX(&w8a8_quantize_act));
+  ops.impl("w8a8_requant_weight", TORCH_BOX(&w8a8_requant_weight));
+  ops.impl("w8a8_gemm", TORCH_BOX(&w8a8_gemm));
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C_gguf, CompositeExplicitAutograd, ops) {
   ops.impl("ggml_moe_get_block_size", TORCH_BOX(&ggml_moe_get_block_size));
   ops.impl("ggml_moe_mma_supported", TORCH_BOX(&ggml_moe_mma_supported));
+  ops.impl("w8a8_supported", TORCH_BOX(&w8a8_supported));
 }
 
 static struct PyModuleDef _module_def = {

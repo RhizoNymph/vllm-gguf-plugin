@@ -276,9 +276,10 @@ def ggml_mul_mat_a8(
     return ggml_mul_mat_a8_triton(W, X, quant_type, row)
 
 
-def w8a8_available() -> bool:
-    """True when the extension has the W8A8 prefill GEMM (csrc/gguf/w8a8)."""
-    return _cuda_kernel_available("ggml_mul_mat_w8a8")
+def w8a8_available(X: torch.Tensor) -> bool:
+    """True when the extension has the W8A8 prefill GEMM (csrc/gguf/w8a8) and
+    ``X`` is on a CUDA device it can run on."""
+    return X.is_cuda and _cuda_kernel_available("ggml_mul_mat_w8a8")
 
 
 @functools.cache

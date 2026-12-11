@@ -182,3 +182,14 @@ def test_supported_shapes():
     assert not ops.w8a8_supported(int(QT.Q4_K), 17400, 5120, 128)  # N % 128
     assert not ops.w8a8_supported(int(QT.Q4_0), 1024, 1024, 128)  # type
     assert not ops.w8a8_supported(int(QT.Q4_K), 1024, 1024, 64)  # group
+
+
+def test_misaligned_weight_is_rejected():
+    n, k = 128, 256
+    raw = torch.from_numpy(random_blocks(QT.Q4_K, n, k)).cuda()
+    buf = torch.empty(raw.numel() + 16, dtype=torch.uint8, device="cuda")
+    shifted = buf[8 : 8 + raw.numel()].view(raw.shape)
+    shifted.copy_(raw)
+    x = torch.randn(64, k, device="cuda").to(torch.bfloat16)
+    with pytest.raises(RuntimeError, match="16-byte aligned"):
+        ops.ggml_mul_mat_w8a8(shifted, x, int(QT.Q4_K), n, 128)

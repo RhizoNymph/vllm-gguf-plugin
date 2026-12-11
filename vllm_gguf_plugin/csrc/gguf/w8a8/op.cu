@@ -12,6 +12,7 @@
 #include <torch/csrc/stable/ops.h>
 #include <torch/csrc/stable/tensor.h>
 
+#include <cstdint>
 #include <optional>
 
 using torch::headeronly::ScalarType;
@@ -46,9 +47,14 @@ gguf_w8a8::DType to_dtype(ScalarType s) {
                                    : gguf_w8a8::DType::F16;
 }
 
+// The kernels load W and X 16 bytes at a time. A shard packed after a Q6_K or
+// Q8_0 one (210 / 34-byte blocks) can start off that boundary; the Python
+// routing sends those to dequant+cuBLAS, this guards direct calls.
 void check_cuda_contig(const Tensor& t, const char* name) {
   STD_TORCH_CHECK(t.is_cuda() && t.is_contiguous(), "w8a8: ", name,
                   " must be a contiguous CUDA tensor");
+  STD_TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0, "w8a8: ",
+                  name, " must be 16-byte aligned");
 }
 
 void check_launch() {
